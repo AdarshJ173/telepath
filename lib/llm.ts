@@ -40,7 +40,8 @@ const ACTIONS = new Set(['navigate', 'search', 'close', 'activate', 'reload', 'b
 const cleanRef = (v: unknown, loose = false) => {
   const str = String(v ?? '').trim().replace(/^\[|\]$/g, '');
   if (/^t\d+:\d+$/.test(str)) return str;
-  const m = loose ? str.match(/^[a-z]?(\d+)$/i) : null;
+  // Element ids are numbers; models sometimes write "n14" / "#14" / "id14". Node names never belong in ids.
+  const m = str.match(loose ? /^[a-z#]{0,2}(\d+)$/i : /^(?:n|#|id)?(\d+)$/i);
   return m ? m[1] : str;
 };
 
@@ -56,8 +57,19 @@ const cleanRef = (v: unknown, loose = false) => {
 export function normalizeNode(raw: any, index: number): any {
   let n: any = { ...raw };
   if (!n.action) {
-    const key = Object.keys(n).find((k) => ACTIONS.has(k) && n[k] && typeof n[k] === 'object' && !Array.isArray(n[k]));
-    if (key) { n = { ...n, ...n[key], action: key }; delete n[key]; if (n.action === key) n.action = key; }
+    // An action name used as a key. Skip 'key'/'type' (also field names) unless their value is an object.
+    const key = Object.keys(n).find((k) => ACTIONS.has(k) && n[k] !== undefined && n[k] !== null && (typeof n[k] === 'object' || !['key', 'type', 'tab', 'text'].includes(k)));
+    if (key) {
+      const v = n[key]; delete n[key];
+      // {"navigate":"https://.."} / {"answer":"hi"} / {"search":"cats"}: the value is the main argument.
+      if (v && typeof v === 'object' && !Array.isArray(v)) n = { ...n, ...v, action: key };
+      else {
+        const main: Record<string, string> = { navigate: 'url', search: 'query', answer: 'text', synthesize: 'prompt', key: 'key', activate: 'tab', wait: 'for', extract: 'tab', scroll: 'direction' };
+        n.action = key;
+        if (Array.isArray(v) && key === 'click') n.ids = v;
+        else if (v !== true && main[key]) n[main[key]] ??= v;
+      }
+    }
     else if (typeof n.type === 'string' && (ACTIONS.has(n.type) || n.type === 'el')) { n.action = n.type === 'el' ? 'type' : n.type; delete n.type; }
     else if (typeof n.answer === 'string') { n.action = 'answer'; n.text = n.answer; }
     else if (n.el !== undefined && n.text !== undefined) n.action = 'type';
@@ -197,6 +209,9 @@ async function streamOnce(apiKey: string, model: string, messages: unknown[], si
   }
   const dag = parseJson(full);
   dag.nodes = (Array.isArray(dag.nodes) ? dag.nodes : []).map((n: any, i: number) => normalizeNode(n, i));
+  // {"answer":"..."} at the top level instead of an answer node: keep the reply instead of dropping it.
+  const top = dag.answer ?? dag.say ?? dag.text;
+  if (!dag.nodes.length && typeof top === 'string' && top.trim()) { dag.nodes = [{ id: 's0', action: 'answer', text: top }]; dag.done = true; }
   return dag as Dag;
 }
 

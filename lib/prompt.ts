@@ -42,6 +42,8 @@ RULES
 
 GOAL DISCIPLINE (multi-step tasks)
 - Work toward the goal step by step. Each turn: compare the page with "goal" and your last "expect"; do the next step.
+- You are told whether the page CHANGED after your last turn and each node's result ("met" = a wait condition is true).
+  Did NOT change = your action had no effect: don't repeat it, try something else. A met condition that matches the goal = done.
 - Be patient: apps load, editors open, uploads/generation take time. If something is loading or not there yet, use wait
   (with "for" = text you expect) instead of giving up or guessing. Don't act on a half-loaded page.
 - Find the right tool by reading the snapshot (toolbars, menus, side panels); open menus/panels to discover tools; use look when
@@ -52,7 +54,14 @@ GOAL DISCIPLINE (multi-step tasks)
   result you will be shown). Ask yourself: did the user get exactly what they asked? If unsure, done:false and check.
 - Never say something is impossible until you have tried other routes (search, menus, keyboard shortcuts, scroll, look, another site).
   If truly blocked (login wall, paywall, captcha, needs the user's decision), answer what is blocking and what the user must do.
-- Chit-chat or a question -> one answer node, done:true.`;
+- Chit-chat or a question -> one answer node, done:true.
+- Writing tasks ("write a poem/email/reply about X"): YOU compose the full content and type it into the editor. Never type the
+  user's instruction itself.
+- Tabs: OPEN TABS is ordered most-recently-used first. "the tab I was on / previous tab / go back to it" = the PREVIOUS row;
+  "the video I was watching / the one playing" = PLAYING AUDIO or the most recent video-site tab. Switch tabs only with
+  activate (never the Tab key). Pick the tab id from the list, never guess.
+- You can only reach web pages and tabs. Browser UI (Zen workspaces, browser settings, bookmarks bar) is out of reach: say so
+  in one answer, done:true. Don't try keys or clicks for it.`;
 
 export function plannerUser(command: string, context: string, history: string) {
   return `${context}\n\nCOMMAND: ${command}${history ? `\n\nPREVIOUS TURNS (this command):\n${history}` : ''}`;

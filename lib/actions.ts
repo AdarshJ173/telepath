@@ -149,7 +149,9 @@ export function makeActions() {
       const sr = (e as HTMLElement).shadowRoot; if (sr) { t += '\n' + (sr.textContent ?? ''); walk(sr); }
     });
     if (t.length < 200000) walk(document);
-    const fields = [...document.querySelectorAll<HTMLInputElement>('input,textarea')].map((i) => i.value).join(' ');
+    const fields = [...document.querySelectorAll<HTMLInputElement>('input,textarea')].map((i) => i.value).join(' ')
+      + ' ' + [...document.querySelectorAll('[aria-label],[title],[placeholder],img[alt]')].slice(0, 3000)
+        .map((e) => e.getAttribute('aria-label') || e.getAttribute('title') || e.getAttribute('placeholder') || e.getAttribute('alt')).join(' ');
     return (t + ' ' + fields + ' ' + document.title).toLowerCase().replace(/\s+/g, ' ');
   }
 

@@ -386,7 +386,22 @@ export default defineBackground({ persistent: true, main() {
     const panes = focused ? await visiblePanes(focused) : [];
     const pos = (p: Pane, i: number) => panes.length === 1 ? 'FOCUSED' : panes.length === 2 ? (i === 0 ? 'LEFT' : 'RIGHT') : `PANE ${i + 1} of ${panes.length} (left→right)`;
     const paneOf = new Map(panes.map((p, i) => [p.tab.id, pos(p, i) + (p.focused ? ', focused' : '')]));
-    const list = tabs.slice(0, 60).map((t) => `${t.id} | ${(t.title ?? '').slice(0, 60)} | ${(t.url ?? '').slice(0, 90)}${paneOf.has(t.id) ? `  <- ${paneOf.get(t.id)}` : ''}`);
+    // Most recently used first, so "the tab I was on / watching" = the top non-active rows. Flags tell what each tab is doing.
+    const now = Date.now();
+    const ago = (ms: number) => ms < 60e3 ? `${Math.round(ms / 1e3)}s` : ms < 3600e3 ? `${Math.round(ms / 60e3)}m` : `${Math.round(ms / 3600e3)}h`;
+    const byRecent = [...tabs].sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0) || ((b as any).lastAccessed ?? 0) - ((a as any).lastAccessed ?? 0));
+    let prevMarked = false;
+    const list = byRecent.slice(0, 60).map((t) => {
+      const flags = [
+        t.id === focused?.id ? 'ACTIVE' : '',
+        !prevMarked && t.id !== focused?.id && t.windowId === focused?.windowId ? (prevMarked = true, 'PREVIOUS (tab the user was on before)') : '',
+        t.audible ? 'PLAYING AUDIO' : '', t.mutedInfo?.muted ? 'muted' : '', t.pinned ? 'pinned' : '',
+        t.windowId !== focused?.windowId ? `window ${t.windowId}` : '',
+        (t as any).lastAccessed && !t.active ? `used ${ago(now - (t as any).lastAccessed)} ago` : '',
+        paneOf.get(t.id) ?? '',
+      ].filter(Boolean).join(', ');
+      return `${t.id} | ${(t.title ?? '').slice(0, 60)} | ${(t.url ?? '').slice(0, 90)}${flags ? `  <- ${flags}` : ''}`;
+    });
     const budget = panes.length > 1 ? 14000 : 24000;
     const snaps = await Promise.all(panes.map(async (p, i) => {
       const prefix = p.focused ? '' : `t${p.tab.id}:`;
@@ -396,7 +411,7 @@ export default defineBackground({ persistent: true, main() {
     const splitNote = panes.length > 1
       ? `\nSPLIT VIEW: ${panes.length} tabs are visible side by side (${panes.map((p, i) => `${pos(p, i)}=tab ${p.tab.id}`).join(', ')}). "left"/"right" refer to these panes. Elements of the focused pane are [n]; elements of other panes are [t<tabId>:n] - use them as-is.\n`
       : '';
-    return { ctx: `OPEN TABS (id | title | url):\n${list.join('\n')}\n${splitNote}\n${snaps.join('\n\n') || '(active page is a browser page with no content access)'}`, panes };
+    return { ctx: `OPEN TABS, most recently used first (id | title | url | state):\n${list.join('\n')}\n${splitNote}\n${snaps.join('\n\n') || '(active page is a browser page with no content access)'}`, panes };
   }
 
   async function screenshot(windowId: number): Promise<string | undefined> {
@@ -467,7 +482,7 @@ export default defineBackground({ persistent: true, main() {
       const out = await runDag(routed, { activeTabId: tab?.id ?? -1, windowId, signal });
       const failed = routed.nodes.filter((n) => !out.has(n.id));
       if (!failed.length) return undefined;
-      if (!routed.fallback) throw new Error('could not do that');
+      // Never fail on the fast path: anything it couldn't do instantly goes to the agent, which sees every tab.
       log('router', 'no instant match, handing to the agent');
     }
 
@@ -492,11 +507,14 @@ export default defineBackground({ persistent: true, main() {
       setStage('planning');
       const runner = new DagRunner({
         activeTabId: cur?.id ?? -1, windowId: cur?.windowId ?? windowId, signal,
-        onNodeDone: (id, ok, info) => results.push(`${id}: ${ok ? 'ok' : 'FAILED - ' + info}`),
+        onNodeDone: (id, ok, info) => results.push(`${id}: ${ok ? 'ok' + (info ? ` (${String(info).slice(0, 120)})` : '') : 'FAILED - ' + info}`),
       });
       // Actions start executing while the model is still streaming the rest of the plan.
       // Unchanged page across several turns with nothing working = stalled; stop instead of burning steps.
-      stall = ctx === lastCtx ? stall + 1 : 0; lastCtx = ctx;
+      const pageSig = ctx.replace(/, used \d+[smh] ago/g, '');
+      const pageChanged = turn === 1 || pageSig !== lastCtx;
+      if (turn > 1) history += `→ after turn ${turn - 1}: the page ${pageChanged ? 'CHANGED' : 'did NOT change'}.\n`;
+      stall = pageChanged ? 0 : stall + 1; lastCtx = pageSig;
       if (stall >= 4) throw new Error('stuck: the page stopped changing');
       const head = (goal ? `GOAL: ${goal}\n` : '') + (expect ? `LAST EXPECTATION: ${expect}\n` : '')
         + (verifying ? `VERIFY NOW: you said the task is done. Check the page above against GOAL. If it is truly achieved return {"nodes":[],"done":true}. If not, continue with the next steps (done:false).\n` : '')
@@ -523,9 +541,11 @@ export default defineBackground({ persistent: true, main() {
       if (anyFailed) wantLook = true; // after a failure the next turn also gets a screenshot (tier-4 fallback)
       // Same failing plan again? Tell the model, and give up after the second repeat instead of looping.
       const sig = JSON.stringify(dag.nodes.map(({ id, ...rest }: any) => rest));
-      if (anyFailed && sig === lastSig) {
-        if (++repeats >= 2) throw new Error(`stuck: ${results.find((r) => r.includes('FAILED'))?.replace(/^.*FAILED - /, '')}`);
-        history += `NOTE: you repeated the exact same failing action. Do something DIFFERENT (another element, scroll, look, or answer).\n`;
+      // Same step again is fine while it keeps changing the page (scroll until found, "next" in a carousel).
+      // Same step on an unchanged page, or the same failure, is a loop.
+      if (sig === lastSig && (anyFailed || !pageChanged)) {
+        if (++repeats >= 2) throw new Error(`stuck: ${results.find((r) => r.includes('FAILED'))?.replace(/^.*FAILED - /, '') ?? 'repeating the same step'}`);
+        history += `NOTE: you repeated the exact same action${anyFailed ? ' and it failed again' : ''}. If the goal is already met, return done:true. Otherwise do something DIFFERENT (another element, look, or answer).\n`;
       } else repeats = 0;
       lastSig = sig;
 
