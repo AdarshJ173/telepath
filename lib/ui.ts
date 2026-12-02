@@ -15,7 +15,7 @@ const CSS = `
   box-shadow: 0 0 8px var(--c); }
 .busy-anim { animation: pulse .7s ease-in-out infinite; }
 
-iframe.ring { position: fixed; left: 50%; bottom: 10px; transform: translateX(-50%); width: 76px; height: 76px;
+iframe.ring { position: fixed; left: 50%; bottom: 8px; transform: translateX(-50%); width: 52px; height: 52px;
   border: 0; background: transparent; color-scheme: normal; pointer-events: none; }
 .mini { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); height: 22px; padding: 0 10px;
   display: flex; align-items: center; gap: 6px; border-radius: 11px; background: rgba(14,14,18,.88);
@@ -75,7 +75,7 @@ export class Ui {
         this.status.innerHTML = '';
         f = document.createElement('iframe');
         f.className = 'ring';
-        f.src = browser.runtime.getURL(`/ring.html?size=64&phase=${s.phase}` as any);
+        f.src = browser.runtime.getURL(`/ring.html?size=40&phase=${s.phase}` as any);
         f.setAttribute('allowtransparency', 'true');
         this.status.appendChild(f);
       }

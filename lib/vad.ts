@@ -45,6 +45,7 @@ export class Vad {
     let speaking = false, rec: Float32Array[] = [], voicedMs = 0, silentMs = 0, totalMs = 0;
 
     this.proc.onaudioprocess = (e) => {
+      if (this.paused) { speaking = false; above = 0; rec = []; return; }
       const d = new Float32Array(e.inputBuffer.getChannelData(0));
       let sum = 0, zc = 0;
       for (let i = 0; i < d.length; i++) { sum += d[i] * d[i]; if (i && (d[i] >= 0) !== (d[i - 1] >= 0)) zc++; }
@@ -76,6 +77,11 @@ export class Vad {
       }
     };
   }
+
+  private paused = false;
+  /** Keep the device open but stop listening (no re-prompt needed to resume). */
+  pause() { this.paused = true; this.stream?.getAudioTracks().forEach((t) => (t.enabled = false)); }
+  resume() { this.paused = false; this.stream?.getAudioTracks().forEach((t) => (t.enabled = true)); }
 
   stop() {
     try { this.proc.disconnect(); this.hp.disconnect(); this.src.disconnect(); } catch {}

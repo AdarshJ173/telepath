@@ -47,5 +47,5 @@ const say = (t: string) => { msg.textContent = t; setTimeout(() => { if (msg.tex
     paint(on);
   };
 
-  $('mic').onclick = () => browser.tabs.create({ url: browser.runtime.getURL('/mic.html?grant=1' as any) });
+  $('mic').onclick = async () => { await browser.runtime.sendMessage({ type: 'set-listening', on: true }); paint(true); };
 })();

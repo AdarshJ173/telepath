@@ -100,16 +100,36 @@ export default defineBackground(() => {
     await ready;
   }
 
+  let chromeGrantTried = false;
   async function micOn(): Promise<boolean> {
     micReady ??= ensureMicHost().finally(() => { micReady = undefined; });
     await micReady;
-    const state = waitMsg('mic-state', 4000).catch(() => ({ state: 'error', error: 'mic did not start' }));
-    browser.runtime.sendMessage({ type: 'mic-start', target: 'mic' }).catch(() => {});
-    const r = await state;
+    const ask = (ms: number) => {
+      const st = waitMsg('mic-state', ms).catch(() => ({ state: 'timeout' }));
+      browser.runtime.sendMessage({ type: 'mic-start', target: 'mic' }).catch(() => {});
+      return st;
+    };
+    let r: any = await ask(4000);
     if (r.state === 'on') return true;
-    // Never granted for the extension origin yet: open the one-time grant page.
-    await browser.tabs.create({ url: MIC_URL + '?grant=1', active: true });
-    flashError(r.state === 'denied' ? 'Allow the microphone in the tab that just opened' : r.error ?? 'mic error');
+
+    if (isFirefox && micTabId !== undefined) {
+      // Gecko only shows a permission prompt in a visible tab: show the host tab once, let the user allow,
+      // then hide it again and return to where they were. Never loops: one attempt per toggle.
+      const prev = await focusedTab();
+      try { await (browser.tabs as any).show?.(micTabId); } catch {}
+      await browser.tabs.update(micTabId, { active: true });
+      r = await waitMsg('mic-state', 60000).then((m) => m, () => ({ state: 'timeout' }));
+      if (prev?.id !== undefined && prev.id !== micTabId) await browser.tabs.update(prev.id, { active: true }).catch(() => {});
+      try { await (browser.tabs as any).hide?.(micTabId); } catch {}
+      if (r.state === 'on') return true;
+    } else if (!isFirefox && !chromeGrantTried) {
+      // Chromium offscreen documents can't prompt: grant once in a visible extension page, then retry.
+      chromeGrantTried = true;
+      const granted = waitMsg('mic-granted', 60000).then(() => true, () => false);
+      await browser.tabs.create({ url: MIC_URL + '?grant=1', active: true });
+      if (await granted) { r = await ask(4000); if (r.state === 'on') return true; }
+    }
+    flashError(r.state === 'denied' ? 'Microphone blocked: allow it for Telepath' : 'Microphone did not start');
     return false;
   }
   function micOff() { browser.runtime.sendMessage({ type: 'mic-stop', target: 'mic' }).catch(() => {}); }
@@ -172,10 +192,6 @@ export default defineBackground(() => {
         return;
       case 'utterance':
         if (listening) handleUtterance(msg.audio);
-        return;
-      case 'mic-granted':
-        // First-run grant just happened: start the listening session the user asked for.
-        setTimeout(() => setListening(true), 300);
         return;
       case 'mic-speech':
         if (msg.speaking && listening && !busy) speculate();
