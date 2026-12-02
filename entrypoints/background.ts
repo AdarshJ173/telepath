@@ -212,7 +212,7 @@ export default defineBackground({ persistent: true, main() {
     listening = on; lastAnswer = ''; lastText = on ? 'Listening…' : '';
     pushUi();
     if (on) { if (!(await micOn())) { listening = false; pushUi(); } }
-    else micOff();
+    else { micOff(); if (busy || queue.length) halt(); }
   }
 
   // ================= hotkeys =================
@@ -230,8 +230,9 @@ export default defineBackground({ persistent: true, main() {
     log('hotkey', 'listen via', source);
     hotkeyAt = Date.now();
     prewarm();
+    // A running task is halted by the hotkey, whatever state the mic is in. Pressing it while busy = full stop.
+    if (busy || queue.length) { halt(); if (listening) await setListening(false); return; }
     listeningToggledByHotkey = !listening;
-    const t = await focusedTab();
     await setListening(!listening);
   }
   function onTextHotkey(source: string) {
@@ -307,10 +308,19 @@ export default defineBackground({ persistent: true, main() {
       if (!busy && stage === 'transcribing') setStage('idle');
       const plain = text.replace(/[^\p{L}\p{N}\s']/gu, '').trim();
       if (plain.length < 2 || JUNK.test(plain)) { log('stt', 'ignored as noise/filler'); setStage('idle'); return; }
-      if (/^(stop|cancel|never ?mind|abort)$/i.test(plain)) { ctrl?.abort(); queue.length = 0; lastText = 'Cancelled'; pushUi(); return; }
+      if (/^(stop|cancel|never ?mind|abort|halt)$/i.test(plain)) { halt(); return; }
       if (/^(stop listening|go to sleep|turn off)$/i.test(plain)) { setListening(false); return; }
       enqueue(text, 'voice');
     } catch (e) { flashError((e as Error).message); }
+  }
+
+  /** Hard stop: abort the running task (in-flight LLM stream, waits, next turns) and drop anything queued. */
+  function halt() {
+    log('halt', 'task stopped by user');
+    queue.length = 0;
+    ctrl?.abort();
+    busy = false; stage = 'idle'; lastText = 'Stopped'; lastAnswer = '';
+    pushUi();
   }
 
   function enqueue(text: string, src: 'voice' | 'text') {
@@ -327,6 +337,7 @@ export default defineBackground({ persistent: true, main() {
       ctrl = new AbortController();
       try {
         const answer = await runCommand(text, ctrl.signal);
+        if (ctrl.signal.aborted) continue;
         lastAnswer = answer ?? '';
         busy = false; stage = 'idle'; lastText = listening ? 'Listening…' : '';
         pushUi();
@@ -496,6 +507,7 @@ export default defineBackground({ persistent: true, main() {
       const wasVerifying = verifying; verifying = false;
       for (const n of dag.nodes) runner.add(n); // anything the stream parser missed
       const out = await runner.finish();
+      if (signal.aborted) throw new Error('aborted');
       log('plan', `turn ${turn}`, JSON.stringify({ nodes: dag.nodes, done: dag.done }).slice(0, 600), '→', results.join('; '));
       if (!dag.nodes.length) {
         if (dag.done === true || retriedEmpty) { if (wasVerifying) log('plan', 'goal verified'); return dag.say ?? answer; }
