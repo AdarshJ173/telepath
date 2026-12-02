@@ -35,7 +35,7 @@ export function parseJson(out: string): any {
 }
 
 const ACTIONS = new Set(['navigate', 'search', 'close', 'activate', 'reload', 'back', 'forward', 'duplicate', 'pin', 'unpin',
-  'mute', 'unmute', 'reopen', 'group', 'scroll', 'click', 'type', 'select', 'key', 'extract', 'synthesize', 'answer', 'look', 'hints', 'wait_load']);
+  'mute', 'unmute', 'reopen', 'group', 'scroll', 'click', 'type', 'select', 'key', 'extract', 'synthesize', 'answer', 'look', 'hints', 'wait_load', 'wait', 'drag']);
 /** "[42]" / " 42 " → "42"; "t19:45" kept. With `loose`, a letter prefix is also dropped ("n150" → "150"). */
 const cleanRef = (v: unknown, loose = false) => {
   const str = String(v ?? '').trim().replace(/^\[|\]$/g, '');

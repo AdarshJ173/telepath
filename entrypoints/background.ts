@@ -7,7 +7,9 @@ import { log, initBgLog, pushLine, getLog, clearLog } from '../lib/log';
 
 const RESTRICTED = /^(about:|chrome:|edge:|brave:|opera:|vivaldi:|moz-extension:|chrome-extension:|view-source:|file:|data:|https:\/\/(chrome\.google\.com\/webstore|chromewebstore\.google\.com|addons\.mozilla\.org|microsoftedge\.microsoft\.com))/;
 const isFirefox = import.meta.env.BROWSER === 'firefox';
-const MAX_TURNS = 8;
+const MAX_TURNS = 30;            // long tasks; real stop conditions are done, stuck, stall or the time budget
+const TASK_BUDGET_MS = 5 * 60_000;
+const PAGE_ACTIONS = new Set(['click', 'type', 'select', 'key', 'drag', 'scroll']);
 
 export default defineBackground({ persistent: true, main() {
   initBgLog();
@@ -464,8 +466,13 @@ export default defineBackground({ persistent: true, main() {
     let retriedEmpty = false;
     let lastSig = '', repeats = 0;
     let answer: string | undefined;
+    let goal = '', expect = '';
+    let actionTurns = 0, verifying = false, verified = 0;
+    let lastCtx = '', stall = 0;
+    const started = Date.now();
     for (let turn = 1; turn <= MAX_TURNS; turn++) {
       if (signal.aborted) throw new Error('aborted');
+      if (Date.now() - started > TASK_BUDGET_MS) break;
       const cur = (await focusedTab()) ?? tab;
       const { ctx, panes } = turn === 1 ? await liveContext(cur) : await buildContext(cur);
       const sparse = panes.length === 0 || /\(canvas:/.test(ctx) && ctx.length < 1500;
@@ -477,12 +484,21 @@ export default defineBackground({ persistent: true, main() {
         onNodeDone: (id, ok, info) => results.push(`${id}: ${ok ? 'ok' : 'FAILED - ' + info}`),
       });
       // Actions start executing while the model is still streaming the rest of the plan.
-      const dag: Dag = await planStep(text, ctx, history, shot, signal, (n) => { setStage('acting'); runner.add(n); });
+      // Unchanged page across several turns with nothing working = stalled; stop instead of burning steps.
+      stall = ctx === lastCtx ? stall + 1 : 0; lastCtx = ctx;
+      if (stall >= 4) throw new Error('stuck: the page stopped changing');
+      const head = (goal ? `GOAL: ${goal}\n` : '') + (expect ? `LAST EXPECTATION: ${expect}\n` : '')
+        + (verifying ? `VERIFY NOW: you said the task is done. Check the page above against GOAL. If it is truly achieved return {"nodes":[],"done":true}. If not, continue with the next steps (done:false).\n` : '')
+        + (turn > 3 ? `(turn ${turn}, ${Math.round((Date.now() - started) / 1000)}s elapsed)\n` : '');
+      const dag: Dag = await planStep(text, ctx, head + history, shot, signal, (n) => { setStage('acting'); runner.add(n); });
+      if (dag.goal && !goal) goal = String(dag.goal).slice(0, 300);
+      expect = dag.expect ? String(dag.expect).slice(0, 200) : '';
+      const wasVerifying = verifying; verifying = false;
       for (const n of dag.nodes) runner.add(n); // anything the stream parser missed
       const out = await runner.finish();
       log('plan', `turn ${turn}`, JSON.stringify({ nodes: dag.nodes, done: dag.done }).slice(0, 600), '→', results.join('; '));
       if (!dag.nodes.length) {
-        if (dag.done === true || retriedEmpty) return dag.say ?? answer;
+        if (dag.done === true || retriedEmpty) { if (wasVerifying) log('plan', 'goal verified'); return dag.say ?? answer; }
         // The model found nothing to do in the text snapshot: retry once with eyes (screenshot).
         retriedEmpty = true; wantLook = true;
         history += `turn ${turn}: you returned no actions. Use the screenshot to find the target, or scroll.\n`;
@@ -501,10 +517,22 @@ export default defineBackground({ persistent: true, main() {
       } else repeats = 0;
       lastSig = sig;
 
-      // Stop only on an explicit done:true. If the model didn't say, take one more (cheap) look to verify.
-      if (dag.done === true && !anyFailed && !wantLook) return answer;
+      if (dag.nodes.some((n) => PAGE_ACTIONS.has(n.action))) actionTurns++;
       if (answers.length && !anyFailed && dag.nodes.every((n) => n.action === 'answer')) return answer;
       history += `turn ${turn}: ${JSON.stringify({ nodes: dag.nodes, done: dag.done })}\nresults: ${results.join('; ')}\n`;
+      // Stop only on an explicit done:true. One-shot commands finish instantly; multi-step tasks get one
+      // self-check turn ("is the goal really achieved?") before we believe them. A real miss resumes the work.
+      if (dag.done === true && !anyFailed && !wantLook) {
+        // Check when the outcome was never observed: multi-turn work, or a turn whose later steps ran on UI that
+        // changed mid-turn (depends_on a page action) or produced something visual (drag). Single clicks stay instant.
+        const unseen = dag.nodes.some((n) => n.action === 'drag' || (PAGE_ACTIONS.has(n.action) && n.depends_on?.length));
+        const needsCheck = (actionTurns >= 2 || unseen) && verified < 2;
+        if (!needsCheck) return answer;
+        verifying = true; verified++;
+        log('plan', 'verifying goal before finishing');
+      }
+      // Keep the prompt bounded on long tasks: the oldest turns are summarized away.
+      if (history.length > 6000) history = '…(earlier turns trimmed)\n' + history.slice(-5000).replace(/^[^\n]*\n/, '');
 
       // Let the page react (navigation, dialogs, SPA renders) before looking again.
       const touched = new Set<number>([cur?.id ?? -1, ...[...out.values()].map((o) => o.tabId ?? -1)].filter((x) => x >= 0));
@@ -514,7 +542,7 @@ export default defineBackground({ persistent: true, main() {
       }));
     }
     if (answer) return answer;
-    throw new Error('stopped after too many steps');
+    throw new Error(goal ? `ran out of steps before: ${goal}` : 'stopped after too many steps');
   }
 
   pushUi();

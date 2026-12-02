@@ -142,6 +142,74 @@ export function makeActions() {
     });
   }
 
+  /** Page text including open shadow roots and same-origin iframes are handled per frame by the caller. */
+  function pageText(): string {
+    let t = document.body?.innerText ?? '';
+    const walk = (root: Document | ShadowRoot) => root.querySelectorAll('*').forEach((e) => {
+      const sr = (e as HTMLElement).shadowRoot; if (sr) { t += '\n' + (sr.textContent ?? ''); walk(sr); }
+    });
+    if (t.length < 200000) walk(document);
+    const fields = [...document.querySelectorAll<HTMLInputElement>('input,textarea')].map((i) => i.value).join(' ');
+    return (t + ' ' + fields + ' ' + document.title).toLowerCase().replace(/\s+/g, ' ');
+  }
 
-  return { reveal, get, click, type, key, clickText, settle };
+  /** Wait for text to appear (`want`) or disappear (`gone`); with neither, wait for the page to go quiet.
+   * Event-driven (MutationObserver), so it returns the instant the condition holds. */
+  function waitFor(want: string | undefined, gone: string | undefined, ms: number): Promise<string> {
+    const w = want?.toLowerCase().trim(), g = gone?.toLowerCase().trim();
+    if (!w && !g) return settle(500, ms).then(() => 'quiet');
+    const ok = () => { const t = pageText(); return (!w || t.includes(w)) && (!g || !t.includes(g)); };
+    if (ok()) return Promise.resolve('met');
+    return new Promise((resolve, reject) => {
+      let pending = false;
+      const check = () => { pending = false; if (ok()) finish(true); };
+      const mo = new MutationObserver(() => { if (!pending) { pending = true; setTimeout(check, 120); } });
+      mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true });
+      const poll = setInterval(check, 700); // catches canvas/shadow changes the observer can't see
+      const hard = setTimeout(() => finish(false), ms);
+      function finish(met: boolean) {
+        mo.disconnect(); clearInterval(poll); clearTimeout(hard);
+        met ? resolve('met') : reject(new Error(`timed out after ${ms}ms waiting for ${w ? `"${want}"` : ''}${g ? ` "${gone}" to disappear` : ''}`));
+      }
+    });
+  }
+
+  /** Press-move-release through points given as fractions (0..1) of the element's box: drawing, sliders, drag&drop. */
+  async function drag(el: Element, points: [number, number][]) {
+    if (!Array.isArray(points) || points.length < 2) throw new Error('drag needs at least 2 points');
+    reveal(el);
+    await nextFrame();
+    const r = el.getBoundingClientRect();
+    const at = ([fx, fy]: [number, number]) => {
+      const x = r.left + Math.min(Math.max(+fx, 0), 1) * r.width, y = r.top + Math.min(Math.max(+fy, 0), 1) * r.height;
+      return { x, y, target: (document.elementFromPoint(x, y) ?? el) as Element };
+    };
+    const fire = (t: Element, type: string, x: number, y: number, buttons: number) => {
+      const init = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons, view: window };
+      if (type.startsWith('pointer')) t.dispatchEvent(new PointerEvent(type, { ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true, pressure: buttons ? 0.5 : 0 }));
+      else t.dispatchEvent(new MouseEvent(type, init));
+    };
+    // Interpolate so apps that sample moves (canvas brushes) get a smooth stroke.
+    const path: { x: number; y: number; target: Element }[] = [];
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = at(points[i]!), b = at(points[i + 1]!);
+      const steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 6));
+      for (let k = 0; k < steps; k++) {
+        const x = a.x + (b.x - a.x) * k / steps, y = a.y + (b.y - a.y) * k / steps;
+        path.push({ x, y, target: k === 0 ? a.target : (document.elementFromPoint(x, y) ?? el) });
+      }
+    }
+    path.push(at(points[points.length - 1]!));
+    const s = path[0]!;
+    fire(s.target, 'pointerover', s.x, s.y, 0); fire(s.target, 'pointerdown', s.x, s.y, 1); fire(s.target, 'mousedown', s.x, s.y, 1);
+    for (let i = 1; i < path.length; i++) {
+      const p = path[i]!;
+      fire(p.target, 'pointermove', p.x, p.y, 1); fire(p.target, 'mousemove', p.x, p.y, 1);
+      if (i % 4 === 0) await nextFrame();
+    }
+    const e = path[path.length - 1]!;
+    fire(e.target, 'pointerup', e.x, e.y, 0); fire(e.target, 'mouseup', e.x, e.y, 0);
+  }
+
+  return { reveal, get, click, type, key, clickText, settle, waitFor, drag };
 }

@@ -24,10 +24,12 @@ export type Action =
   | { action: 'answer'; text: string }
   | { action: 'look' }
   | { action: 'hints'; tab?: TabRef }
-  | { action: 'wait_load'; tab?: TabRef };
+  | { action: 'wait_load'; tab?: TabRef }
+  | { action: 'wait'; tab?: TabRef; for?: string; gone?: string; ms?: number }
+  | { action: 'drag'; tab?: TabRef; el: ElRef; points: [number, number][] };
 
 export type DagNode = Action & { id: string; depends_on?: string[] };
-export interface Dag { nodes: DagNode[]; say?: string; done?: boolean; /** router plan: on failure hand the command to the agent */ fallback?: boolean }
+export interface Dag { nodes: DagNode[]; say?: string; done?: boolean; /** success criteria, stated on turn 1 */ goal?: string; /** what the page should show after these nodes */ expect?: string; /** router plan: on failure hand the command to the agent */ fallback?: boolean }
 
 export type UiLevel = 'full' | 'minimal' | 'dot';
 

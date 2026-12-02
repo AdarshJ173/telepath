@@ -18,7 +18,7 @@ export default defineContentScript({
     const getUi = () => (ui ??= new Ui());
 
     const act = makeActions();
-    const { click, type, key, clickText, settle, get, reveal } = act;
+    const { click, type, key, clickText, settle, get, reveal, waitFor, drag } = act;
     const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r(null)));
 
     // ---------- Vimium-style hints ----------
@@ -114,6 +114,8 @@ export default defineContentScript({
           for (const id of msg.ids as number[]) { await click(get(id)); await nextFrame(); }
         });
         case 'click-text': return reply(() => click(clickText(msg.text)));
+        case 'wait': return reply(() => waitFor(msg.for, msg.gone, msg.ms ?? 8000));
+        case 'drag': return reply(() => drag(get(msg.id), msg.points));
         case 'type': return reply(() => type(get(msg.id), msg.text, msg.submit));
         case 'select': return reply(() => {
           const el = get(msg.id) as HTMLSelectElement;

@@ -286,6 +286,22 @@ async function execNode(n: DagNode, ctx: RunCtx, out: Map<string, NodeOut>): Pro
         else await toFrame(p.tabId, p.frameId, { type: 'select', id: p.local, option: a.option });
         return { tabId: p.tabId };
       }
+      case 'wait': {
+        // Patience: wait until text appears/disappears (or the page goes quiet), never longer than ms.
+        const tab = (await resolveTab(a.tab))!;
+        const ms = Math.min(Math.max(Number(a.ms) || 8000, 300), 30000);
+        await waitLoad(tab, ms);
+        await ensureContent(tab);
+        const r = await toFrame(tab, 0, { type: 'wait', for: a.for, gone: a.gone, ms });
+        return { tabId: tab, text: String(r ?? '') };
+      }
+      case 'drag': {
+        const tab = (await resolveTab(a.tab))!;
+        const p = parseEl(a.el, tab);
+        await ensureContent(p.tabId);
+        await toFrame(p.tabId, p.frameId, { type: 'drag', id: p.local, points: a.points });
+        return { tabId: p.tabId };
+      }
       case 'key': case 'scroll': case 'hints': {
         const tab = (await resolveTab(a.tab))!;
         await ensureContent(tab);
