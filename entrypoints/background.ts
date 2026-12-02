@@ -85,14 +85,11 @@ export default defineBackground({ persistent: true, main() {
   }
 
   // ================= microphone host =================
-  // One long-lived host page owns the mic for the whole browser session:
-  //   Chromium → offscreen document.   Zen/Firefox → one extension tab, hidden from the tab strip.
-  // The stream is opened once and then only muted/unmuted, so after the very first "Allow" there are
-  // no prompts, no tab switching and no reloads on later hotkey presses. (Gecko can't capture from the
-  // background page itself, and can only show a permission prompt in a visible tab.)
-  let micTabId: number | undefined;
-  let hostIsNew = false;
-  let micReady: Promise<void> | undefined;
+  //   Chromium   → offscreen document (invisible), one-time grant page.
+  //   Zen/Firefox → native Rust host via Native Messaging (no tab, no window, no browser prompt);
+  //                 if it isn't installed, a small popup window that minimizes itself once capture starts.
+  // Gecko only *starts* getUserMedia in a visible document and Zen ignores tabs.hide, so no pure-extension
+  // approach can be fully invisible there.
   const MIC_URL = browser.runtime.getURL('/mic.html');
 
   function waitMsg(type: string, ms: number, pred: (m: any) => boolean = () => true): Promise<any> {
@@ -109,75 +106,99 @@ export default defineBackground({ persistent: true, main() {
     else if (stage === 'hearing') setStage('transcribing');
   }
 
-  browser.tabs.onRemoved.addListener((id) => { if (id === micTabId) { log('mic', 'host tab was closed; the next start needs one quick visible moment'); micTabId = undefined; } });
-  async function findMicTab(): Promise<number | undefined> {
-    if (micTabId !== undefined) { try { await browser.tabs.get(micTabId); return micTabId; } catch { micTabId = undefined; } }
-    const t = (await browser.tabs.query({})).find((x) => x.url?.startsWith(MIC_URL));
-    return (micTabId = t?.id);
+  // ---- Zen/Firefox path 1: native Rust host (no tab, no window, no browser permission) ----
+  let native: Browser.runtime.Port | undefined;
+  let nativeMissing = false;
+  function nativeConnect(): Promise<boolean> {
+    if (native) return Promise.resolve(true);
+    if (nativeMissing) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => { if (!settled) { settled = true; resolve(ok); } };
+      let port: Browser.runtime.Port;
+      try { port = browser.runtime.connectNative('telepath_audio'); } catch (e) { log('mic', 'native unavailable', (e as Error).message); nativeMissing = true; return done(false); }
+      port.onMessage.addListener((m: any) => {
+        switch (m?.type) {
+          case 'ready': native = port; log('mic', 'native host ready', m.version); done(true); break;
+          case 'state': log('mic', 'native', m.listening ? `on: "${m.device ?? ''}" @ ${m.rate ?? '?'} Hz` : 'off'); break;
+          case 'speech': onSpeech(!!m.speaking); break;
+          case 'utterance':
+            log('mic', 'utterance', `${m.ms}ms`, listening ? '' : '(ignored: not listening)');
+            if (listening) handleUtterance(m.audio);
+            break;
+          case 'log': log('native', m.msg); break;
+          case 'error': log('native', 'ERROR', m.message); flashError(`Microphone: ${m.message}`); break;
+        }
+      });
+      port.onDisconnect.addListener(() => {
+        const err = (port as any).error?.message ?? browser.runtime.lastError?.message ?? '';
+        if (native === port) { native = undefined; log('mic', 'native host disconnected', err); if (listening) { listening = false; pushUi(); } }
+        else { nativeMissing = /not found|No such|not allowed|missing/i.test(err) || !err; log('mic', 'native host not installed → popup-window fallback', err); }
+        done(false);
+      });
+      setTimeout(() => done(!!native), 1500);
+    });
   }
 
-  async function ensureMicHost() {
-    if (!isFirefox) {
-      const off = (globalThis as any).chrome.offscreen;
-      if (!(await off.hasDocument?.())) {
-        const ready = waitMsg('mic-ready', 5000);
-        await off.createDocument({ url: 'mic.html', reasons: ['USER_MEDIA'], justification: 'Voice commands' });
-        await ready;
-        log('mic', 'offscreen host created');
-      }
-      return;
+  // ---- Zen/Firefox path 2: a small popup window, minimized right after capture starts ----
+  // (Gecko only starts getUserMedia in a visible document, and Zen ignores tabs.hide.)
+  let micWinId: number | undefined;
+  browser.windows.onRemoved.addListener((id) => { if (id === micWinId) { micWinId = undefined; log('mic', 'mic window was closed'); } });
+  async function popupMicOn(): Promise<boolean> {
+    if (micWinId !== undefined) {
+      try { await browser.windows.get(micWinId); } catch { micWinId = undefined; }
     }
-    if (await findMicTab() !== undefined) return;
-    hostIsNew = true;
-    const ready = waitMsg('mic-ready', 5000).catch(() => null);
-    const t = await browser.tabs.create({ url: MIC_URL, active: false, index: 0 });
-    micTabId = t.id;
-    // Never let the browser unload the mic host to save memory.
-    try { await browser.tabs.update(t.id!, { autoDiscardable: false } as any); } catch {}
-    await ready;
-    try { await (browser.tabs as any).hide?.(t.id); } catch (e) { log('mic', 'tabs.hide unavailable', (e as Error).message); }
-    log('mic', 'host tab created', t.id);
+    const prev = await browser.windows.getLastFocused().catch(() => undefined);
+    const isNew = micWinId === undefined;
+    if (isNew) {
+      const ready = waitMsg('mic-ready', 6000).catch(() => null);
+      const w = await browser.windows.create({ url: MIC_URL, type: 'popup', width: 260, height: 120, focused: true });
+      micWinId = w?.id;
+      await ready;
+      log('mic', 'mic window created', micWinId);
+    }
+    const state = waitMsg('mic-state', 60000, (m) => m.state !== 'pending').catch(() => ({ state: 'timeout' }));
+    browser.runtime.sendMessage({ type: 'mic-start', target: 'mic' }).catch(() => {});
+    const r: any = await state;
+    if (isNew && micWinId !== undefined) {
+      await browser.windows.update(micWinId, { state: 'minimized' }).catch(() => {});
+      if (prev?.id !== undefined) await browser.windows.update(prev.id, { focused: true }).catch(() => {});
+    }
+    log('mic', 'popup host state', r.state, r.error ?? '');
+    return r.state === 'on';
+  }
+
+  // ---- Chromium: offscreen document (invisible) + one-time grant page ----
+  async function chromeMicOn(): Promise<boolean> {
+    const off = (globalThis as any).chrome.offscreen;
+    if (!(await off.hasDocument?.())) {
+      const ready = waitMsg('mic-ready', 5000);
+      await off.createDocument({ url: 'mic.html', reasons: ['USER_MEDIA'], justification: 'Voice commands' });
+      await ready;
+      log('mic', 'offscreen host created');
+    }
+    const ask = () => {
+      const st = waitMsg('mic-state', 4000, (m) => m.state !== 'pending').catch(() => ({ state: 'timeout' }));
+      browser.runtime.sendMessage({ type: 'mic-start', target: 'mic' }).catch(() => {});
+      return st;
+    };
+    if ((await ask() as any).state === 'on') return true;
+    const granted = waitMsg('mic-granted', 60000).then(() => true, () => false);
+    log('mic', 'opening one-time grant page');
+    await browser.tabs.create({ url: MIC_URL + '?grant=1', active: true });
+    return (await granted) && (await ask() as any).state === 'on';
   }
 
   async function micOn(): Promise<boolean> {
-    micReady ??= ensureMicHost().finally(() => { micReady = undefined; });
-    await micReady;
-    const state = waitMsg('mic-state', 70000, (m) => m.state !== 'pending');
-    browser.runtime.sendMessage({ type: 'mic-start', target: 'mic' }).catch(() => {});
-    // Already granted → "on" arrives in a few ms. Otherwise the browser is waiting on a prompt it can
-    // only show in a visible tab: reveal the host tab once, then go straight back.
-    let revealed: number | undefined;
-    const reveal = setTimeout(async () => {
-      if (isFirefox && micTabId !== undefined) {
-        log('mic', 'permission prompt needed: showing host tab once');
-        revealed = (await focusedTab())?.id;
-        try { await (browser.tabs as any).show?.(micTabId); } catch {}
-        await browser.tabs.update(micTabId, { active: true }).catch(() => {});
-      }
-    }, hostIsNew ? 0 : 1200);
-    hostIsNew = false;
-    const r = await state.catch(() => ({ state: 'timeout' }));
-    clearTimeout(reveal);
-    if (revealed !== undefined) {
-      await browser.tabs.update(revealed, { active: true }).catch(() => {});
-      try { await (browser.tabs as any).hide?.(micTabId); } catch {}
-    }
-    log('mic', 'state', r.state, r.error ?? '');
-    if (r.state === 'on') return true;
-    if (!isFirefox) {
-      // Chromium offscreen docs can't prompt: grant once on a visible extension page, then retry.
-      const granted = waitMsg('mic-granted', 60000).then(() => true, () => false);
-      log('mic', 'opening one-time grant page');
-      await browser.tabs.create({ url: MIC_URL + '?grant=1', active: true });
-      if (!(await granted)) { flashError('Microphone not granted'); return false; }
-      const again = waitMsg('mic-state', 4000, (m) => m.state !== 'pending').catch(() => ({ state: 'timeout' }));
-      browser.runtime.sendMessage({ type: 'mic-start', target: 'mic' }).catch(() => {});
-      if ((await again).state === 'on') return true;
-    }
-    flashError(r.state === 'denied' ? 'Microphone blocked: click the mic icon in the address bar of the Telepath tab and allow it' : `Microphone did not start (${r.state})`);
-    return false;
+    let ok = false;
+    if (!isFirefox) ok = await chromeMicOn();
+    else if (await nativeConnect()) { native!.postMessage({ cmd: 'start' }); ok = true; }
+    else ok = await popupMicOn();
+    if (!ok) flashError('Microphone did not start: see the debug log');
+    return ok;
   }
   function micOff() {
+    native?.postMessage({ cmd: 'stop' });
     browser.runtime.sendMessage({ type: 'mic-stop', target: 'mic' }).catch(() => {});
     stage = 'idle';
   }

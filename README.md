@@ -138,7 +138,12 @@ npm run build:firefox    # → .output/firefox-mv2
 
 - **Chrome / Brave / Edge / Arc:** open `chrome://extensions`, turn on Developer mode, choose *Load unpacked*, and pick `.output/chrome-mv3`.
 - **Zen / Firefox:** open `about:debugging#/runtime/this-firefox`, choose *Load Temporary Add-on*, and pick `.output/firefox-mv2/manifest.json`.
-- **First voice session:** a one-time page asks for the microphone. Allow it and tick *Remember*. From then on, one grant covers every site.
+- **Microphone, Chrome / Brave / Edge:** the first `Ctrl+Shift+Space` opens a one-time page. Click *Allow*. After that the mic runs invisibly in an offscreen document.
+- **Microphone, Zen / Firefox (recommended):** install the tiny native mic host once. It needs Rust (`cargo`):
+  ```bash
+  npm run native:install
+  ```
+  Then reload the extension. Telepath records from your OS default mic through Native Messaging, so there's no tab, no window and no browser prompt, on every page and workspace. Without it, Telepath falls back to a small popup window that minimizes itself after the mic starts. Gecko only *starts* `getUserMedia` in a visible document, and Zen ignores `tabs.hide`, so an extension alone can't be fully invisible there.
 
 > **Security note:** a key in `.env` is compiled into your local build so the extension works without setup.
 > Never publish a build made with your key. To share a build, leave `.env` empty and paste the key in the popup instead.
@@ -165,6 +170,8 @@ entrypoints/
   popup/          settings: indicator level, models, key, mic grant
   text/           text capsule for restricted pages
   extract.ts      Defuddle article extractor, injected on demand
+native/
+  telepath-audio-host/  Rust (cpal) mic host for Zen/Firefox: adaptive VAD + 16 kHz WAV over Native Messaging
 lib/
   router.ts       deterministic Layer-0 commands
   snapshot.ts     DOM → model-readable text with stable element ids

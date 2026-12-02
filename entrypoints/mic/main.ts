@@ -36,7 +36,7 @@ async function start() {
     starting ??= open().finally(() => { starting = undefined; });
     await starting;
     vad!.resume();
-    say('Telepath is listening', 'This tab hosts the microphone. Keep it open; it hides itself.');
+    say('Telepath microphone', 'This window keeps the mic running and minimizes itself. Tip: run npm run native:install for a fully invisible mic.');
     send({ type: 'mic-state', state: 'on' });
   } catch (e) {
     const name = (e as Error).name;
