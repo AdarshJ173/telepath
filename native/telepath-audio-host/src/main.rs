@@ -19,12 +19,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-const TARGET_RATE: u32 = 16_000;
-const FRAME: usize = 320; // 20 ms @ 16 kHz
-const PREROLL_MS: usize = 350;
+const TARGET_RATE: u32 = 16_000;      // what STT receives
+const PROC_RATE: u32 = 48_000;        // RNNoise works on 10 ms frames at 48 kHz
+const FRAME: usize = nnnoiseless::FRAME_SIZE; // 480 samples = 10 ms
+const FRAME_MS: usize = 10;
+const PREROLL_MS: usize = 300;
 const HANGOVER_MS: usize = 700;
 const START_MS: usize = 120;
-const MIN_VOICED_MS: usize = 300;
+const MIN_VOICED_MS: usize = 250;
+const P_START: f32 = 0.6;   // RNNoise voice probability to count a frame as speech
+const P_KEEP: f32 = 0.3;    // below this (for HANGOVER_MS) the utterance ends
 const MAX_MS: usize = 20_000; // 20 s → ~640 KB WAV → ~850 KB base64 (< 1 MB native message limit)
 
 #[derive(Deserialize)]
@@ -64,55 +68,75 @@ enum Audio {
     Reset,
 }
 
-/// Adaptive VAD: tracks the room noise floor; speech must rise well above it for START_MS to count
-/// (fans, traffic, music beds never trigger), keeps a pre-roll so the first syllable isn't clipped,
-/// ends after HANGOVER_MS of quiet, and drops blips with less than MIN_VOICED_MS of voiced audio.
+/// Speech detection on RNNoise output: every 10 ms frame is denoised (like a browser's noiseSuppression)
+/// and gets a voice probability from the network. Speech starts after START_MS of mostly-voiced frames,
+/// ends after HANGOVER_MS of non-voice, keeps a pre-roll so the first syllable isn't clipped, and drops
+/// blips with under MIN_VOICED_MS of voice. Energy alone isn't used, so fans/hum/traffic never trigger it
+/// and quiet raw mics (no browser AGC) still work.
 fn vad_worker(rx: Receiver<Audio>, out: Out) {
-    let frame_ms = FRAME * 1000 / TARGET_RATE as usize;
+    let mut den = nnnoiseless::DenoiseState::new();
     let mut pending: Vec<f32> = Vec::with_capacity(FRAME * 4);
-    let mut pre: std::collections::VecDeque<Vec<f32>> = Default::default();
-    let pre_max = PREROLL_MS / frame_ms;
-    let mut floor = 0.004f32;
-    let (mut above, mut speaking) = (0usize, false);
-    let (mut rec, mut voiced, mut silent, mut total): (Vec<f32>, usize, usize, usize) = (Vec::new(), 0, 0, 0);
+    let mut inbuf = vec![0f32; FRAME];
+    let mut outbuf = vec![0f32; FRAME];
+    let mut pre: std::collections::VecDeque<Vec<f32>> = Default::default(); // denoised, 16 kHz
+    let pre_max = PREROLL_MS / FRAME_MS;
+    let mut window: std::collections::VecDeque<bool> = Default::default(); // last START_MS of voiced flags
+    let start_n = START_MS / FRAME_MS;
+    let mut speaking = false;
+    let (mut rec, mut voiced, mut quiet, mut total): (Vec<f32>, usize, usize, usize) = (Vec::new(), 0, 0, 0);
+    // stats for the debug log
+    let (mut st_frames, mut st_pmax, mut st_rms_max, mut st_last) = (0usize, 0f32, 0f32, std::time::Instant::now());
 
     while let Ok(msg) = rx.recv() {
         let samples = match msg {
             Audio::Reset => {
-                pending.clear(); pre.clear(); above = 0; speaking = false; rec.clear();
+                pending.clear(); pre.clear(); window.clear(); speaking = false; rec.clear();
+                den = nnnoiseless::DenoiseState::new();
                 continue;
             }
             Audio::Samples(s) => s,
         };
         pending.extend_from_slice(&samples);
         while pending.len() >= FRAME {
-            let f: Vec<f32> = pending.drain(..FRAME).collect();
-            let rms = (f.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
-            let zcr = f.windows(2).filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0)).count() as f32 / FRAME as f32;
-            let start_t = (floor * 3.2).max(0.012);
-            let stop_t = (floor * 2.0).max(0.008);
-            let is_voiced = rms > start_t && zcr < 0.35;
+            for (i, x) in pending.drain(..FRAME).enumerate() { inbuf[i] = x * 32767.0; } // RNNoise wants i16 scale
+            let p = den.process_frame(&mut outbuf, &inbuf);
+            // denoised 48 kHz → 16 kHz by averaging each 3 samples (low-pass + decimate)
+            let f16: Vec<f32> = outbuf.chunks_exact(3).map(|c| (c[0] + c[1] + c[2]) / (3.0 * 32767.0)).collect();
+            let rms = (f16.iter().map(|x| x * x).sum::<f32>() / f16.len() as f32).sqrt();
+            let is_voice = p >= P_START && rms > 0.002;
+
+            st_frames += 1; st_pmax = st_pmax.max(p); st_rms_max = st_rms_max.max(rms);
+            if st_last.elapsed().as_secs() >= 5 {
+                send(&out, json!({"type": "log", "msg": format!("audio ok: {} frames in 5s, max voice-prob {:.2}, max level {:.3}{}", st_frames, st_pmax, st_rms_max, if st_frames == 0 { " (NO AUDIO ARRIVING)" } else { "" })}));
+                st_frames = 0; st_pmax = 0.0; st_rms_max = 0.0; st_last = std::time::Instant::now();
+            }
 
             if !speaking {
-                floor = (floor * 0.97 + rms * 0.03).clamp(0.0015, 0.08);
-                pre.push_back(f);
+                pre.push_back(f16);
                 if pre.len() > pre_max { pre.pop_front(); }
-                above = if is_voiced { above + 1 } else { 0 };
-                if above * frame_ms >= START_MS {
+                window.push_back(is_voice);
+                if window.len() > start_n { window.pop_front(); }
+                // ≥ 2/3 of the last START_MS voiced → speech started
+                if window.len() == start_n && window.iter().filter(|v| **v).count() * 3 >= start_n * 2 {
                     speaking = true;
                     rec = pre.iter().flatten().copied().collect();
-                    voiced = above * frame_ms; silent = 0; total = rec.len() * 1000 / TARGET_RATE as usize;
+                    voiced = window.iter().filter(|v| **v).count() * FRAME_MS;
+                    quiet = 0; total = pre.len() * FRAME_MS;
+                    window.clear();
                     send(&out, json!({"type": "speech", "speaking": true}));
                 }
                 continue;
             }
-            rec.extend_from_slice(&f);
-            total += frame_ms;
-            if rms > stop_t { silent = 0; if is_voiced { voiced += frame_ms; } } else { silent += frame_ms; }
-            if silent >= HANGOVER_MS || total >= MAX_MS {
-                speaking = false; above = 0; pre.clear();
+            rec.extend_from_slice(&f16);
+            total += FRAME_MS;
+            if p >= P_KEEP { quiet = 0; if is_voice { voiced += FRAME_MS; } } else { quiet += FRAME_MS; }
+            if quiet >= HANGOVER_MS || total >= MAX_MS {
+                speaking = false; pre.clear();
                 send(&out, json!({"type": "speech", "speaking": false}));
                 if voiced >= MIN_VOICED_MS {
+                    // trim most of the trailing silence (keep 150 ms) to save upload + STT time
+                    let keep = rec.len().saturating_sub((quiet.saturating_sub(150)) * TARGET_RATE as usize / 1000);
+                    rec.truncate(keep.max(1));
                     let wav = wav16k(&rec);
                     send(&out, json!({"type": "utterance", "audio": B64.encode(wav), "ms": total}));
                 } else {
@@ -148,14 +172,21 @@ fn open_stream(tx: Sender<Audio>, out: Out) -> Result<(cpal::Stream, String, u32
     let host = cpal::default_host();
     let dev = host.default_input_device().ok_or("no default input device")?;
     let name = dev.name().unwrap_or_else(|_| "default".into());
-    let cfg = dev.default_input_config().map_err(|e| e.to_string())?;
+    // Prefer capturing at 48 kHz (no resampling at all); otherwise use the device default and resample.
+    let cfg = dev.supported_input_configs().ok()
+        .and_then(|mut it| it.find(|c| c.min_sample_rate().0 <= PROC_RATE && c.max_sample_rate().0 >= PROC_RATE
+            && matches!(c.sample_format(), cpal::SampleFormat::F32 | cpal::SampleFormat::I16)))
+        .map(|c| c.with_sample_rate(cpal::SampleRate(PROC_RATE)))
+        .map_or_else(|| dev.default_input_config().map_err(|e| e.to_string()), Ok)?;
     let rate = cfg.sample_rate().0;
     let ch = cfg.channels() as usize;
-    let ratio = rate as f64 / TARGET_RATE as f64;
-    let mut acc = 0f64; let mut acc_n = 0usize; let mut pos = 0f64;
+    // Linear-interpolating resampler to 48 kHz (identity when the device already runs at 48 kHz).
+    let step = rate as f64 / PROC_RATE as f64;
+    let mut t = 0f64; let mut prev = 0f32;
     let mut push = move |mono: f32, buf: &mut Vec<f32>| {
-        acc += mono as f64; acc_n += 1; pos += 1.0;
-        if pos >= ratio { pos -= ratio; buf.push((acc / acc_n as f64) as f32); acc = 0.0; acc_n = 0; }
+        if step == 1.0 { buf.push(mono); return; }
+        while t <= 1.0 { buf.push(prev + (mono - prev) * t as f32); t += step; }
+        t -= 1.0; prev = mono;
     };
     let err_out = out.clone();
     let err_fn = move |e: cpal::StreamError| send(&err_out, json!({"type": "error", "message": format!("stream: {e}")}));
@@ -189,14 +220,14 @@ fn run_file(path: &str, tx: Sender<Audio>) {
     let ch = u16::from_le_bytes([d[22], d[23]]) as usize;
     let rate = u32::from_le_bytes([d[24], d[25], d[26], d[27]]) as f64;
     let data = d.windows(4).position(|w| w == b"data").expect("data chunk") + 8;
-    let ratio = rate / TARGET_RATE as f64;
-    let (mut acc, mut n, mut pos, mut buf) = (0f64, 0usize, 0f64, Vec::new());
+    let step = rate / PROC_RATE as f64;
+    let (mut t, mut prev, mut buf) = (0f64, 0f32, Vec::new());
     for fr in d[data..].chunks_exact(2 * ch) {
         let mono = fr.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).sum::<f32>() / ch as f32;
-        acc += mono as f64; n += 1; pos += 1.0;
-        if pos >= ratio { pos -= ratio; buf.push((acc / n as f64) as f32); acc = 0.0; n = 0; }
+        while t <= 1.0 { buf.push(prev + (mono - prev) * t as f32); t += step; }
+        t -= 1.0; prev = mono;
     }
-    buf.extend(std::iter::repeat(0.0).take(TARGET_RATE as usize)); // 1 s of trailing silence ends the utterance
+    buf.extend(std::iter::repeat(0.0).take(PROC_RATE as usize)); // 1 s of trailing silence ends the utterance
     for c in buf.chunks(480) { let _ = tx.send(Audio::Samples(c.to_vec())); }
 }
 

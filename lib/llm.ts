@@ -34,6 +34,46 @@ export function parseJson(out: string): any {
   return JSON.parse(out.slice(a, b + 1));
 }
 
+const ACTIONS = new Set(['navigate', 'search', 'close', 'activate', 'reload', 'back', 'forward', 'duplicate', 'pin', 'unpin',
+  'mute', 'unmute', 'reopen', 'group', 'scroll', 'click', 'type', 'select', 'key', 'extract', 'synthesize', 'answer', 'look', 'hints', 'wait_load']);
+/** "[42]" / " 42 " → "42"; "t19:45" kept. With `loose`, a letter prefix is also dropped ("n150" → "150"). */
+const cleanRef = (v: unknown, loose = false) => {
+  const str = String(v ?? '').trim().replace(/^\[|\]$/g, '');
+  if (/^t\d+:\d+$/.test(str)) return str;
+  const m = loose ? str.match(/^[a-z]?(\d+)$/i) : null;
+  return m ? m[1] : str;
+};
+
+/**
+ * Repairs the shapes small models produce and gives every node a DETERMINISTIC id (its index), so a node
+ * seen while streaming and the same node in the final JSON are recognised as one and never run twice.
+ *   {"navigate":{"url":..}}            → {"action":"navigate","url":..}
+ *   {"answer":{"text":..}}             → {"action":"answer","text":..}
+ *   {"click":{"ids":[..]}}             → {"action":"click","ids":[..]}
+ *   {"type":"el","text":..}            → {"action":"type",...}
+ *   ids ["[42]","n7"], el "n150"       → "42", "7", "150"
+ */
+export function normalizeNode(raw: any, index: number): any {
+  let n: any = { ...raw };
+  if (!n.action) {
+    const key = Object.keys(n).find((k) => ACTIONS.has(k) && n[k] && typeof n[k] === 'object' && !Array.isArray(n[k]));
+    if (key) { n = { ...n, ...n[key], action: key }; delete n[key]; if (n.action === key) n.action = key; }
+    else if (typeof n.type === 'string' && (ACTIONS.has(n.type) || n.type === 'el')) { n.action = n.type === 'el' ? 'type' : n.type; delete n.type; }
+    else if (typeof n.answer === 'string') { n.action = 'answer'; n.text = n.answer; }
+    else if (n.el !== undefined && n.text !== undefined) n.action = 'type';
+    else if (n.ids || n.target) n.action = 'click';
+    else if (n.url) n.action = 'navigate';
+  }
+  // ids: never strip letters ("n1" is the model naming a node, not element 1, so let it fail visibly)
+  if (Array.isArray(n.ids)) n.ids = n.ids.map((x: unknown) => cleanRef(x)).filter((x: string) => x !== '');
+  if (n.el !== undefined) n.el = cleanRef(n.el, true);
+  if (n.action === 'type' && n.el === undefined && n.ids?.length) n.el = n.ids[0];
+  n.id = String(n.id ?? `s${index}`);
+  if (n.depends_on && !Array.isArray(n.depends_on)) n.depends_on = [n.depends_on];
+  if (n.depends_on === null) delete n.depends_on;
+  return n;
+}
+
 /**
  * Incrementally pulls complete objects out of the "nodes":[ ... ] array of a JSON document that is
  * still being streamed, so each action can start before the model finishes writing the rest.
@@ -46,7 +86,8 @@ export class NodeStreamParser {
   private esc = false;
   private objStart = -1;
   private scan = 0;
-  constructor(private onNode: (n: any) => void) {}
+  private count = 0;
+  constructor(private onNode: (n: any, index: number) => void) {}
   push(chunk: string) {
     this.buf += chunk;
     if (this.pos < 0) {
@@ -62,7 +103,8 @@ export class NodeStreamParser {
       else if (c === '}') {
         this.depth--;
         if (this.depth === 0 && this.objStart >= 0) {
-          try { this.onNode(JSON.parse(this.buf.slice(this.objStart, i + 1))); } catch { /* malformed node: final parse will catch it */ }
+          try { this.onNode(JSON.parse(this.buf.slice(this.objStart, i + 1)), this.count); } catch { /* malformed: final parse handles it */ }
+          this.count++;
           this.objStart = -1;
         }
       } else if (c === ']' && this.depth === 0) { this.pos = Number.MAX_SAFE_INTEGER; this.scan = this.buf.length; return; }
@@ -101,7 +143,7 @@ export async function planStep(command: string, context: string, history: string
           ctrls.forEach((o, j) => { if (j !== i) o?.abort(); });
           return true;
         },
-        (n) => { if (winner === i) onNode(n); },
+        (n, idx) => { if (winner === i) onNode(normalizeNode(n, idx)); },
       ).then((dag) => { if (winner === i) resolve(dag); }, (e) => {
         if (winner === i) return reject(e);          // winner broke mid-stream
         if (winner >= 0) return;                     // loser aborted: expected
@@ -117,7 +159,7 @@ export async function planStep(command: string, context: string, history: string
 }
 
 async function streamOnce(apiKey: string, model: string, messages: unknown[], signal: AbortSignal,
-  onFirst: () => boolean, onNode: (n: any) => void): Promise<Dag> {
+  onFirst: () => boolean, onNode: (n: any, index: number) => void): Promise<Dag> {
   const body: Record<string, unknown> = {
     model, messages, temperature: 0, max_tokens: 2000, stream: true,
     provider: { sort: 'latency' }, reasoning: { enabled: false }, response_format: { type: 'json_object' },
@@ -154,7 +196,7 @@ async function streamOnce(apiKey: string, model: string, messages: unknown[], si
     }
   }
   const dag = parseJson(full);
-  if (!Array.isArray(dag.nodes)) dag.nodes = [];
+  dag.nodes = (Array.isArray(dag.nodes) ? dag.nodes : []).map((n: any, i: number) => normalizeNode(n, i));
   return dag as Dag;
 }
 

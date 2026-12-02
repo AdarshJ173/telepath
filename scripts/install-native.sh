@@ -23,7 +23,7 @@ for dir in \
   "$HOME/.mozilla/native-messaging-hosts" \
   "${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/native-messaging-hosts" \
   "$HOME/.zen/native-messaging-hosts" \
-  "${XDG_CONFIG_HOME:-$HOME/.config}/zen/native-messaging-hosts" \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/zen/native-messaging-hosts"; do
   mkdir -p "$dir"
   printf '%s\n' "$MANIFEST" > "$dir/telepath_audio.json"
   echo "manifest → $dir/telepath_audio.json"

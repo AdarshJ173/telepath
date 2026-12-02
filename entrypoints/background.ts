@@ -462,6 +462,7 @@ export default defineBackground({ persistent: true, main() {
     let history = '';
     let wantLook = false;
     let retriedEmpty = false;
+    let lastSig = '', repeats = 0;
     let answer: string | undefined;
     for (let turn = 1; turn <= MAX_TURNS; turn++) {
       if (signal.aborted) throw new Error('aborted');
@@ -492,6 +493,13 @@ export default defineBackground({ persistent: true, main() {
       if (answers.length) answer = answers.join('\n');
       const anyFailed = results.some((r) => r.includes('FAILED'));
       if (anyFailed) wantLook = true; // after a failure the next turn also gets a screenshot (tier-4 fallback)
+      // Same failing plan again? Tell the model, and give up after the second repeat instead of looping.
+      const sig = JSON.stringify(dag.nodes.map(({ id, ...rest }: any) => rest));
+      if (anyFailed && sig === lastSig) {
+        if (++repeats >= 2) throw new Error(`stuck: ${results.find((r) => r.includes('FAILED'))?.replace(/^.*FAILED - /, '')}`);
+        history += `NOTE: you repeated the exact same failing action. Do something DIFFERENT (another element, scroll, look, or answer).\n`;
+      } else repeats = 0;
+      lastSig = sig;
 
       // Stop only on an explicit done:true. If the model didn't say, take one more (cheap) look to verify.
       if (dag.done === true && !anyFailed && !wantLook) return answer;

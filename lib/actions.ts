@@ -112,7 +112,7 @@ export function makeActions() {
       const btn = findSend(el);
       if (btn) { await click(btn); await sleep(150); }
       else if (form) { try { form.requestSubmit(); } catch { form.submit(); } }
-      if (el.isConnected && currentText(el) === before && !btn && !form) throw new Error('typed, but could not find how to send/submit');
+      // No form and no send button: a live-filter field (search-as-you-type). Typing itself was the action.
     }
   }
 
