@@ -1,76 +1,169 @@
-// OpenRouter client: DAG planner, synthesizer, and audio transcription.
+// OpenRouter client: planner step, synthesizer, transcription. Reasoning is always disabled for latency.
 import type { Dag } from './types';
+import { getSettings } from './settings';
+import { PLANNER_SYSTEM, plannerUser } from './prompt';
 
-const URL = 'https://openrouter.ai/api/v1/chat/completions';
-
-export interface LlmSettings {
-  apiKey: string;
-  plannerModel: string;
-  sttModel: string;
-}
-
-export const DEFAULTS: LlmSettings = {
-  apiKey: typeof __OPENROUTER_KEY__ === 'string' ? __OPENROUTER_KEY__ : '',
-  plannerModel: 'deepseek/deepseek-v4.1-flash-1017',
-  sttModel: 'assemblyai/universal-3-6-pro',
-};
-
-export async function getSettings(): Promise<LlmSettings> {
-  const s = (await browser.storage.local.get('settings')).settings as Partial<LlmSettings> | undefined;
-  return { ...DEFAULTS, ...Object.fromEntries(Object.entries(s ?? {}).filter(([, v]) => v)) };
-}
+const CHAT = 'https://openrouter.ai/api/v1/chat/completions';
+const headers = (key: string) => ({ Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'X-Title': 'Telepath' });
 
 async function chat(model: string, messages: unknown[], json: boolean, signal?: AbortSignal): Promise<string> {
   const s = await getSettings();
-  if (!s.apiKey) throw new Error('No OpenRouter key: set it in the extension options or .env');
+  if (!s.apiKey) throw new Error('No OpenRouter key: set it in the Telepath popup');
   const body: Record<string, unknown> = {
-    model, messages, temperature: 0,
+    model, messages, temperature: 0, max_tokens: 2000,
     provider: { sort: 'latency' },
-    reasoning: { effort: 'low' },
+    reasoning: { enabled: false },
   };
   if (json) body.response_format = { type: 'json_object' };
-  const r = await fetch(URL, {
-    method: 'POST', signal,
-    headers: { Authorization: `Bearer ${s.apiKey}`, 'Content-Type': 'application/json', 'X-Title': 'TenFingers' },
-    body: JSON.stringify(body),
-  });
+  let r = await fetch(CHAT, { method: 'POST', signal, headers: headers(s.apiKey), body: JSON.stringify(body) });
+  if (r.status === 400) {
+    // Some models refuse reasoning:false; retry once with minimal effort instead of failing.
+    const t = await r.text();
+    if (!/reasoning/i.test(t)) throw new Error(`OpenRouter 400: ${t.slice(0, 200)}`);
+    body.reasoning = { effort: 'minimal' };
+    r = await fetch(CHAT, { method: 'POST', signal, headers: headers(s.apiKey), body: JSON.stringify(body) });
+  }
   if (!r.ok) throw new Error(`OpenRouter ${r.status}: ${(await r.text()).slice(0, 200)}`);
   const j = await r.json();
   return j.choices?.[0]?.message?.content ?? '';
 }
 
-const PLANNER_SYSTEM = `You are the planner of a browser controller. Convert the user's command into a PARALLEL action graph (JSON DAG).
-Output ONLY JSON: {"nodes":[...], "say": "<optional very short reply to show the user>"}.
-Each node: {"id":"n1", "depends_on":["..."]?, "action": ..., ...params}. Nodes without dependencies run concurrently, so only add depends_on when a node truly needs another's result.
+export function parseJson(out: string): any {
+  const a = out.indexOf('{'), b = out.lastIndexOf('}');
+  if (a < 0 || b < a) throw new Error('Planner returned no JSON');
+  return JSON.parse(out.slice(a, b + 1));
+}
 
-Actions:
-- navigate {url, tab?, background?}       tab: "new" (default) | "active" | <tabId>
-- search {query, engine?, tab?}            engine: google|youtube|github|amazon|wikipedia|reddit|perplexity|maps
-- activate {tab}                           tab: <tabId>
-- close {tab? | match?}                    match: fuzzy text over title/url, closes ALL matches
-- reload|back|forward|duplicate|pin|unpin|mute|unmute {tab?|match?}
-- group {match, title?}
-- scroll {tab?, direction: up|down|top|bottom}
-- click {tab?, target}                     target: {"index": N, "text": "visible label"} (always give both when known)
-- type {tab?, target, text, submit?}       text may reference node outputs as $n2
-- extract {tab?}                           returns the page as clean markdown (output usable by later nodes)
-- synthesize {prompt}                      LLM writes text from depends_on outputs (reference them as $nX in prompt); output usable as $id
-- wait_load {tab}                          wait until the tab finished loading
-Tab references: numeric tabId from the tab list, "active", or "$nX" meaning the tab opened by node nX.
-To act on a page you just opened: navigate (n1) -> wait_load {tab:"$n1"} -> extract/click {tab:"$n1"}.
-Use element indexes from ACTIVE TAB ELEMENTS only for the active tab. For other tabs use target {"text": ...}.
-If the command is a question answerable from the visible page, use extract then synthesize; put the answer in synthesize.
-Prefer the fewest nodes. Never invent tab ids.`;
+/**
+ * Incrementally pulls complete objects out of the "nodes":[ ... ] array of a JSON document that is
+ * still being streamed, so each action can start before the model finishes writing the rest.
+ */
+export class NodeStreamParser {
+  private buf = '';
+  private pos = -1;      // index just inside the nodes array, -1 = not found yet
+  private depth = 0;
+  private inStr = false;
+  private esc = false;
+  private objStart = -1;
+  private scan = 0;
+  constructor(private onNode: (n: any) => void) {}
+  push(chunk: string) {
+    this.buf += chunk;
+    if (this.pos < 0) {
+      const m = /"nodes"\s*:\s*\[/.exec(this.buf);
+      if (!m) return;
+      this.pos = this.scan = m.index + m[0].length;
+    }
+    for (let i = this.scan; i < this.buf.length; i++) {
+      const c = this.buf[i];
+      if (this.inStr) { if (this.esc) this.esc = false; else if (c === '\\') this.esc = true; else if (c === '"') this.inStr = false; continue; }
+      if (c === '"') { this.inStr = true; continue; }
+      if (c === '{') { if (this.depth === 0) this.objStart = i; this.depth++; }
+      else if (c === '}') {
+        this.depth--;
+        if (this.depth === 0 && this.objStart >= 0) {
+          try { this.onNode(JSON.parse(this.buf.slice(this.objStart, i + 1))); } catch { /* malformed node: final parse will catch it */ }
+          this.objStart = -1;
+        }
+      } else if (c === ']' && this.depth === 0) { this.pos = Number.MAX_SAFE_INTEGER; this.scan = this.buf.length; return; }
+    }
+    this.scan = this.buf.length;
+  }
+}
 
-export async function plan(command: string, context: string, signal?: AbortSignal): Promise<Dag> {
+/** One planner turn, streamed and hedged.
+ * `onNode` fires for each action as soon as it is fully generated.
+ * If the primary model hasn't produced a token within HEDGE_MS, the same request is sent to a backup
+ * model; whichever starts streaming first wins and the other is aborted (tail-latency insurance). */
+const HEDGE_MS = 900;
+export async function planStep(command: string, context: string, history: string, screenshot: string | undefined,
+  signal: AbortSignal | undefined, onNode: (n: any) => void): Promise<Dag> {
   const s = await getSettings();
-  const out = await chat(s.plannerModel, [
-    { role: 'system', content: PLANNER_SYSTEM },
-    { role: 'user', content: `${context}\n\nCOMMAND: ${command}` },
-  ], true, signal);
-  const j = JSON.parse(out.replace(/^```(?:json)?|```$/g, '').trim());
-  if (!Array.isArray(j.nodes)) throw new Error('Planner returned no nodes');
-  return j as Dag;
+  if (!s.apiKey) throw new Error('No OpenRouter key: set it in the Telepath popup');
+  const text = plannerUser(command, context, history);
+  const user = screenshot ? [{ type: 'text', text }, { type: 'image_url', image_url: { url: screenshot } }] : text;
+  const messages = [{ role: 'system', content: PLANNER_SYSTEM }, { role: 'user', content: user }];
+  const models = [s.plannerModel, ...(s.hedgeModel && s.hedgeModel !== s.plannerModel ? [s.hedgeModel] : [])];
+
+  return new Promise<Dag>((resolve, reject) => {
+    let winner = -1, failures = 0;
+    let hedge: ReturnType<typeof setTimeout> | undefined;
+    const ctrls: AbortController[] = [];
+    const errors: string[] = [];
+    signal?.addEventListener('abort', () => { ctrls.forEach((c) => c.abort()); reject(new Error('aborted')); });
+    const launch = (i: number) => {
+      if (winner >= 0 || i >= models.length || ctrls[i]) return;
+      const c = new AbortController(); ctrls[i] = c;
+      streamOnce(s.apiKey, models[i], messages, c.signal,
+        () => { // first token
+          if (winner >= 0) return false;
+          winner = i; clearTimeout(hedge);
+          ctrls.forEach((o, j) => { if (j !== i) o?.abort(); });
+          return true;
+        },
+        (n) => { if (winner === i) onNode(n); },
+      ).then((dag) => { if (winner === i) resolve(dag); }, (e) => {
+        if (winner === i) return reject(e);          // winner broke mid-stream
+        if (winner >= 0) return;                     // loser aborted: expected
+        errors.push(`${models[i]}: ${(e as Error).message}`);
+        failures++;
+        if (i + 1 < models.length && !ctrls[i + 1]) launch(i + 1); // failed fast: hedge immediately
+        else if (failures >= ctrls.filter(Boolean).length) reject(new Error(errors.join(' | ')));
+      });
+    };
+    hedge = setTimeout(() => launch(1), HEDGE_MS);
+    launch(0);
+  });
+}
+
+async function streamOnce(apiKey: string, model: string, messages: unknown[], signal: AbortSignal,
+  onFirst: () => boolean, onNode: (n: any) => void): Promise<Dag> {
+  const body: Record<string, unknown> = {
+    model, messages, temperature: 0, max_tokens: 2000, stream: true,
+    provider: { sort: 'latency' }, reasoning: { enabled: false }, response_format: { type: 'json_object' },
+  };
+  let r = await fetch(CHAT, { method: 'POST', signal, headers: headers(apiKey), body: JSON.stringify(body) });
+  if (r.status === 400) {
+    const t = await r.text();
+    if (!/reasoning/i.test(t)) throw new Error(`OpenRouter 400: ${t.slice(0, 200)}`);
+    body.reasoning = { effort: 'minimal' };
+    r = await fetch(CHAT, { method: 'POST', signal, headers: headers(apiKey), body: JSON.stringify(body) });
+  }
+  if (!r.ok || !r.body) throw new Error(`OpenRouter ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  const parser = new NodeStreamParser(onNode);
+  let full = '', sse = '', first = true;
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    sse += dec.decode(value, { stream: true });
+    let nl: number;
+    while ((nl = sse.indexOf('\n')) >= 0) {
+      const line = sse.slice(0, nl).trim(); sse = sse.slice(nl + 1);
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (data === '[DONE]') continue;
+      let j: any;
+      try { j = JSON.parse(data); } catch { continue; }
+      if (j.error) throw new Error(j.error.message ?? 'stream error');
+      const delta = j.choices?.[0]?.delta?.content;
+      if (!delta) continue;
+      if (first) { first = false; if (!onFirst()) { reader.cancel().catch(() => {}); throw new Error('lost hedge race'); } }
+      full += delta; parser.push(delta);
+    }
+  }
+  const dag = parseJson(full);
+  if (!Array.isArray(dag.nodes)) dag.nodes = [];
+  return dag as Dag;
+}
+
+/** Open the TLS connection to OpenRouter ahead of time (saves a handshake on the first real call). */
+let lastWarm = 0;
+export function prewarm() {
+  if (Date.now() - lastWarm < 20000) return;
+  lastWarm = Date.now();
+  fetch('https://openrouter.ai/api/v1/models?warm=1', { method: 'HEAD', cache: 'no-store' }).catch(() => {});
 }
 
 export async function synthesize(prompt: string, signal?: AbortSignal): Promise<string> {
@@ -85,11 +178,9 @@ export async function transcribe(wavBase64: string): Promise<string> {
   const s = await getSettings();
   if (!s.apiKey) throw new Error('No OpenRouter key');
   const r = await fetch('https://openrouter.ai/api/v1/audio/transcriptions', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${s.apiKey}`, 'Content-Type': 'application/json', 'X-Title': 'TenFingers' },
+    method: 'POST', headers: headers(s.apiKey),
     body: JSON.stringify({ model: s.sttModel, input_audio: { data: wavBase64, format: 'wav' } }),
   });
   if (!r.ok) throw new Error(`STT ${r.status}: ${(await r.text()).slice(0, 200)}`);
-  const j = await r.json();
-  return String(j.text ?? '').trim().replace(/[.!?]+$/, '');
+  return String((await r.json()).text ?? '').trim();
 }

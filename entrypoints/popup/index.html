@@ -1,0 +1,40 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Telepath</title>
+<link rel="stylesheet" href="./style.css"></head>
+<body>
+<header>
+  <img src="/icon/128.png" alt="">
+  <div><h1>Telepath</h1><p>Voice and text control for your whole browser</p></div>
+  <button id="listen" class="listen" aria-pressed="false"><span class="led"></span><span id="listenLbl">Start listening</span></button>
+</header>
+
+<section>
+  <h2>Indicator</h2>
+  <div class="levels" role="radiogroup">
+    <label><input type="radio" name="uiLevel" value="full"><span class="card"><span class="pv pv-full"><i></i><em>open youtube and…</em></span><b>Full</b><small>Transcript, status and answers</small></span></label>
+    <label><input type="radio" name="uiLevel" value="minimal"><span class="card"><span class="pv pv-min"><i></i></span><b>Minimal</b><small>Voice ring only</small></span></label>
+    <label><input type="radio" name="uiLevel" value="dot"><span class="card"><span class="pv pv-dot"><i></i></span><b>Dot</b><small>A single dot in the top-left corner</small></span></label>
+  </div>
+  <p class="legend"><span class="g"></span>listening <span class="y"></span>thinking <span class="r"></span>error</p>
+</section>
+
+<section>
+  <h2>Shortcuts</h2>
+  <ul class="keys">
+    <li><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Space</kbd><span>Start/stop continuous listening</span></li>
+    <li><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Space</kbd> then <kbd>T</kbd><span>Type a one-shot command</span></li>
+    <li><kbd>Alt</kbd><kbd>Shift</kbd><kbd>T</kbd><span>Type a command (works everywhere)</span></li>
+  </ul>
+  <p class="hint">Say “stop” to cancel a running command, “stop listening” to turn the mic off.</p>
+</section>
+
+<section>
+  <h2>Models</h2>
+  <label class="field">Planner (no thinking, vision)<select id="plannerModel"></select></label>
+  <label class="field" id="customWrap" hidden>Custom model id<input id="customModel" placeholder="provider/model"></label>
+  <label class="field">Speech to text<input id="sttModel"></label>
+  <label class="field">OpenRouter key <small>(blank = the key built in from .env)</small><input id="apiKey" type="password" autocomplete="off"></label>
+  <div class="row"><button id="mic" class="ghost">Grant microphone</button><span id="msg"></span></div>
+</section>
+<script type="module" src="./main.ts"></script>
+</body></html>

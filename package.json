@@ -1,5 +1,5 @@
 {
-  "name": "tenfingers",
+  "name": "telepath",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -14,10 +14,32 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "typescript": "^7.0.2",
     "wxt": "^0.21.5"
   },
   "dependencies": {
-    "defuddle": "^0.19.13"
-  }
+    "defuddle": "^0.19.13",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "voice-ring": "^0.2.0"
+  },
+  "description": "Your browser, at the speed of speech. Voice-first, parallel, millisecond browser control for Zen, Firefox and every Chromium browser.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AdarshJ173/telepath"
+  },
+  "keywords": [
+    "browser-agent",
+    "voice",
+    "webextension",
+    "zen-browser",
+    "firefox",
+    "chrome",
+    "wxt",
+    "llm",
+    "automation"
+  ]
 }

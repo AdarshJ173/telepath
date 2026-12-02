@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
+<defs>
+ <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0B0A12"/><stop offset="1" stop-color="#160B22"/></linearGradient>
+ <linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF7A1A"/><stop offset=".5" stop-color="#FF2D78"/><stop offset="1" stop-color="#7B2FF7"/></linearGradient>
+ <radialGradient id="glow" cx=".78" cy=".5" r=".5"><stop offset="0" stop-color="#FF2D78" stop-opacity=".35"/><stop offset="1" stop-color="#FF2D78" stop-opacity="0"/></radialGradient>
+</defs>
+<rect width="1280" height="400" rx="24" fill="url(#bg)"/><rect width="1280" height="400" rx="24" fill="url(#glow)"/>
+<g transform="translate(88 112)"><rect width="88" height="88" rx="21" fill="url(#g)"/>
+ <g fill="none" stroke="#fff" stroke-linecap="round" transform="scale(.6875)"><path d="M58 44a28 28 0 0 1 0 40" stroke-width="9"/><path d="M74 30a46 46 0 0 1 0 68" stroke-width="9" opacity=".8"/><path d="M90 18a62 62 0 0 1 0 92" stroke-width="8" opacity=".55"/></g>
+ <circle cx="26.1" cy="44" r="9" fill="#fff"/></g>
+<text x="200" y="178" font-size="76" font-weight="800" fill="#fff" letter-spacing="-2.5">Telepath</text>
+<text x="88" y="262" font-size="34" font-weight="600" fill="#fff" letter-spacing="-.5">Your browser, at the speed of speech.</text>
+<text x="88" y="306" font-size="20" fill="#B9B4C7">Talk to any tab. Telepath plans in parallel and moves ten fingers at once, in milliseconds.</text>
+<text x="88" y="346" font-size="16" xml:space="preserve" fill="#8E86A3">Zen · Firefox · Chrome · Brave · Edge · Arc  ·  one codebase  ·  open source  ·  MIT</text>
+<g transform="translate(1000 110)" fill="none" stroke-linecap="round">
+ <circle cx="90" cy="90" r="22" fill="#fff"/>
+ <path d="M130 46a62 62 0 0 1 0 88" stroke="#FF7A1A" stroke-width="10"/>
+ <path d="M158 18a102 102 0 0 1 0 144" stroke="#FF2D78" stroke-width="10" opacity=".85"/>
+ <path d="M186 -10a142 142 0 0 1 0 200" stroke="#7B2FF7" stroke-width="9" opacity=".7"/>
+</g></svg>

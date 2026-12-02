@@ -1,10 +1,11 @@
 // Parallel DAG executor ("ten fingers"). Every node starts the instant its deps resolve.
-import type { Action, Dag, DagNode, Target, IndexedEl } from './types';
+import type { Action, Dag, DagNode, ElRef } from './types';
 import { searchUrl, toUrl } from './router';
 import { synthesize } from './llm';
 
 type Tab = Browser.tabs.Tab;
 const isFirefox = import.meta.env.BROWSER === 'firefox';
+export const FRAME_STRIDE = 100000;
 
 export interface RunCtx {
   activeTabId: number;
@@ -13,10 +14,10 @@ export interface RunCtx {
   onNodeDone?: (id: string, ok: boolean, info?: string) => void;
 }
 
-interface NodeOut { tabId?: number; text?: string }
+export interface NodeOut { tabId?: number; text?: string; answer?: string; look?: boolean }
 
 // ---------- tab matching ----------
-function hostOf(u?: string) { try { return new URL(u!).hostname.replace(/^www\./, ''); } catch { return ''; } }
+export function hostOf(u?: string) { try { return new URL(u!).hostname.replace(/^www\./, ''); } catch { return ''; } }
 
 export function scoreTab(t: Tab, q: string): number {
   const query = q.toLowerCase().replace(/\b(tab|tabs|the|my|all|window)\b/g, '').trim();
@@ -33,50 +34,31 @@ export function scoreTab(t: Tab, q: string): number {
   return s;
 }
 
-async function allTabs(): Promise<Tab[]> { return browser.tabs.query({}); }
-
 export async function matchTabs(q: string): Promise<Tab[]> {
-  const tabs = await allTabs();
-  const scored = tabs.map((t) => [scoreTab(t, q), t] as const).filter(([s]) => s >= 3);
-  return scored.sort((a, b) => b[0] - a[0]).map(([, t]) => t);
+  const tabs = (await browser.tabs.query({})).filter((t) => !(t as any).hidden);
+  return tabs.map((t) => [scoreTab(t, q), t] as const).filter(([s]) => s >= 3).sort((a, b) => b[0] - a[0]).map(([, t]) => t);
 }
 
 // ---------- content messaging ----------
-const CONTENT_FILE = '/content-scripts/content.js';
-
-async function ensureContent(tabId: number): Promise<void> {
+export async function ensureContent(tabId: number): Promise<void> {
   try {
-    const r = await browser.tabs.sendMessage(tabId, { type: 'ping' }, { frameId: 0 });
-    if (r === 'pong') return;
-  } catch { /* not injected */ }
-  await browser.scripting.executeScript({ target: { tabId, allFrames: true }, files: [CONTENT_FILE] });
+    if (await browser.tabs.sendMessage(tabId, { type: 'ping' }, { frameId: 0 }) === 'pong') return;
+  } catch { /* not injected yet */ }
+  await browser.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['/content-scripts/content.js'] });
 }
 
-async function frames(tabId: number): Promise<number[]> {
-  try {
-    const f = await browser.webNavigation.getAllFrames({ tabId });
-    return f?.map((x) => x.frameId) ?? [0];
-  } catch { return [0]; }
+export async function frameIds(tabId: number): Promise<number[]> {
+  try { return (await browser.webNavigation.getAllFrames({ tabId }))?.map((f) => f.frameId) ?? [0]; } catch { return [0]; }
 }
 
-/** Send to the top frame first; for element ops fall back to every frame in parallel (first success wins). */
-export async function toContent<T = unknown>(tabId: number, msg: Record<string, unknown>, allFrames = false): Promise<T> {
-  await ensureContent(tabId);
-  const top = await browser.tabs.sendMessage(tabId, msg, { frameId: 0 }) as { ok: boolean; error?: string; data?: T };
-  if (top?.ok || !allFrames) {
-    if (!top?.ok) throw new Error(top?.error ?? 'content script failed');
-    return top.data as T;
-  }
-  const ids = (await frames(tabId)).filter((f) => f !== 0);
-  if (!ids.length) throw new Error(top?.error ?? 'not found');
-  return Promise.any(ids.map(async (frameId) => {
-    const r = await browser.tabs.sendMessage(tabId, msg, { frameId }) as { ok: boolean; error?: string; data?: T };
-    if (!r?.ok) throw new Error(r?.error);
-    return r.data as T;
-  })).catch(() => { throw new Error(top?.error ?? 'element not found in any frame'); });
+export async function toFrame<T = unknown>(tabId: number, frameId: number, msg: Record<string, unknown>): Promise<T> {
+  const r = await browser.tabs.sendMessage(tabId, msg, { frameId }) as { ok: boolean; error?: string; data?: T } | undefined;
+  if (!r) throw new Error('no response from page');
+  if (!r.ok) throw new Error(r.error ?? 'page action failed');
+  return r.data as T;
 }
 
-function waitLoad(tabId: number, timeout = 15000): Promise<void> {
+export function waitLoad(tabId: number, timeout = 15000): Promise<void> {
   return new Promise((resolve) => {
     let done = false;
     const finish = () => { if (!done) { done = true; browser.tabs.onUpdated.removeListener(l); clearTimeout(t); resolve(); } };
@@ -87,41 +69,123 @@ function waitLoad(tabId: number, timeout = 15000): Promise<void> {
   });
 }
 
+/** Resolve an element ref to (tab, frame, local id). "t19:45" = tab 19, element 45. */
+function parseEl(ref: ElRef, defaultTab: number): { tabId: number; frameId: number; local: number } {
+  let tabId = defaultTab, n: number;
+  const s = String(ref).replace(/[\[\]\s]/g, '');
+  const m = s.match(/^t(\d+):(\d+)$/);
+  if (m) { tabId = Number(m[1]); n = Number(m[2]); } else n = Number(s);
+  if (!Number.isFinite(n)) throw new Error(`bad element id ${ref}`);
+  return { tabId, frameId: Math.floor(n / FRAME_STRIDE), local: n % FRAME_STRIDE };
+}
+
+const isIdRef = (r: unknown) => typeof r === 'number' || /^\[?(t\d+:)?\d+\]?$/.test(String(r));
+
 // ---------- executor ----------
-export async function runDag(dag: Dag, ctx: RunCtx): Promise<Map<string, NodeOut>> {
-  const out = new Map<string, NodeOut>();
-  const started = new Map<string, Promise<NodeOut>>();
-  const byId = new Map(dag.nodes.map((n) => [n.id, n]));
+/** Run a complete DAG. */
+export function runDag(dag: Dag, ctx: RunCtx): Promise<Map<string, NodeOut>> {
+  const r = new DagRunner(ctx);
+  for (const n of dag.nodes) r.add(n);
+  return r.finish();
+}
 
-  const subst = (s: string) => s.replace(/\$([\w-]+)/g, (m, k) => out.get(k)?.text ?? m);
+/**
+ * Streaming DAG runner: nodes can be added while the LLM is still generating.
+ * A node fires the instant it arrives and its dependencies are satisfied.
+ */
+export class DagRunner {
+  private out = new Map<string, NodeOut>();
+  private started = new Map<string, Promise<NodeOut>>();
+  private byId = new Map<string, DagNode>();
+  private arrive = new Map<string, () => void>();
+  private arrived = new Map<string, Promise<void>>();
+  private ended = false;
+  private endWaiters: (() => void)[] = [];
+  constructor(private ctx: RunCtx) {}
 
+  add(n: DagNode) {
+    const id = String(n.id ?? `auto${this.byId.size}`);
+    n.id = id;
+    if (this.byId.has(id)) return;
+    this.byId.set(id, n);
+    this.arrive.get(id)?.();
+    this.start(id);
+  }
+
+  async finish(): Promise<Map<string, NodeOut>> {
+    this.ended = true;
+    this.endWaiters.forEach((f) => f());
+    await Promise.allSettled([...this.started.values()]);
+    return this.out;
+  }
+
+  private waitFor(id: string): Promise<void> {
+    if (this.byId.has(id) || this.ended) return Promise.resolve();
+    if (!this.arrived.has(id)) {
+      this.arrived.set(id, new Promise<void>((res) => { this.arrive.set(id, res); this.endWaiters.push(res); }));
+    }
+    return this.arrived.get(id)!;
+  }
+
+  private start(id: string): Promise<NodeOut> {
+    const existing = this.started.get(id);
+    if (existing) return existing;
+    const p = (async () => {
+      const node = this.byId.get(id);
+      if (!node) return {};
+      for (const d of node.depends_on ?? []) {
+        await this.waitFor(String(d));
+        if (this.byId.has(String(d))) await this.start(String(d)).catch(() => {});
+      }
+      if (this.ctx.signal?.aborted) throw new Error('aborted');
+      try {
+        const r = await execNode(node, this.ctx, this.out);
+        this.out.set(id, r);
+        this.ctx.onNodeDone?.(id, true, r.text);
+        return r;
+      } catch (e) {
+        this.ctx.onNodeDone?.(id, false, (e as Error).message);
+        throw e;
+      }
+    })();
+    this.started.set(id, p);
+    p.catch(() => {});
+    return p;
+  }
+}
+
+async function execNode(n: DagNode, ctx: RunCtx, out: Map<string, NodeOut>): Promise<NodeOut> {
+  const subst = (s: string) => String(s ?? '').replace(/\$([\w-]+)/g, (m, k) => out.get(k)?.text ?? out.get(k)?.answer ?? m);
   const resolveTab = async (ref: unknown, fallbackActive = true): Promise<number | undefined> => {
     if (typeof ref === 'number') return ref;
-    if (ref === undefined || ref === null || ref === 'active') return fallbackActive ? ctx.activeTabId : undefined;
+    if (ref === undefined || ref === null || ref === '' || ref === 'active') return fallbackActive ? ctx.activeTabId : undefined;
     if (typeof ref === 'string') {
       if (/^\d+$/.test(ref)) return Number(ref);
       if (ref.startsWith('$')) return out.get(ref.slice(1))?.tabId;
       if (ref.startsWith('~open:')) {
         const url = ref.slice(6); const h = hostOf(url);
-        const hit = (await allTabs()).find((t) => hostOf(t.url) === h && (new URL(url).pathname === '/' || t.url?.startsWith(url)));
-        return hit?.id;
+        const path = new URL(url).pathname;
+        return (await browser.tabs.query({})).find((t) => !(t as any).hidden && hostOf(t.url) === h && (path === '/' || !!t.url?.includes(path)))?.id;
       }
       if (ref.startsWith('~')) return (await matchTabs(ref.slice(1)))[0]?.id;
       if (ref === 'new') return undefined;
+      return (await matchTabs(ref))[0]?.id;
     }
     return ctx.activeTabId;
   };
+
+  const tabsFor = async (a: { tab?: unknown; match?: string }) =>
+    a.match ? (await matchTabs(a.match)).map((t) => t.id!) : [(await resolveTab(a.tab))!].filter((x) => x !== undefined);
 
   const exec = async (n: DagNode): Promise<NodeOut> => {
     const a = n as Action & { tab?: unknown; match?: string };
     switch (a.action) {
       case 'navigate':
       case 'search': {
-        const url = a.action === 'search' ? searchUrl(a.query, a.engine) : a.url;
+        const url = a.action === 'search' ? searchUrl(a.query, a.engine) : (toUrl(a.url) ?? a.url);
         const tabRef = a.tab ?? 'new';
         if (tabRef === 'new') {
-          const isNewtab = url === 'about:newtab';
-          const t = await browser.tabs.create({ url: isNewtab ? undefined : url, active: !a.background, windowId: ctx.windowId });
+          const t = await browser.tabs.create({ url: url === 'about:newtab' ? undefined : url, active: !a.background, windowId: ctx.windowId });
           return { tabId: t.id };
         }
         const id = await resolveTab(tabRef);
@@ -129,14 +193,13 @@ export async function runDag(dag: Dag, ctx: RunCtx): Promise<Map<string, NodeOut
         return { tabId: id };
       }
       case 'activate': {
-        let id = await resolveTab(a.tab, false);
-        if (id === undefined && typeof a.tab === 'string' && a.tab.startsWith('~open:')) {
-          const t = await browser.tabs.create({ url: a.tab.slice(6), windowId: ctx.windowId });
-          return { tabId: t.id };
+        const id = await resolveTab(a.tab, false);
+        if (id === undefined) {
+          const ref = String(a.tab ?? '');
+          const site = ref.startsWith('~open:') ? ref.slice(6) : toUrl(ref.replace(/^~/, ''));
+          if (site) return { tabId: (await browser.tabs.create({ url: site, windowId: ctx.windowId })).id };
+          throw new Error(`No tab matches "${ref.replace(/^~/, '')}"`);
         }
-        const site = typeof a.tab === 'string' && a.tab.startsWith('~') ? toUrl(a.tab.slice(1)) : null;
-        if (id === undefined && site) return { tabId: (await browser.tabs.create({ url: site, windowId: ctx.windowId })).id };
-        if (id === undefined) throw new Error(`No tab matches "${String(a.tab).replace(/^~/, '')}"`);
         const t = await browser.tabs.update(id, { active: true });
         if (t?.windowId !== undefined) await browser.windows.update(t.windowId, { focused: true });
         return { tabId: id };
@@ -144,11 +207,11 @@ export async function runDag(dag: Dag, ctx: RunCtx): Promise<Map<string, NodeOut
       case 'close': {
         if (a.others) {
           const tabs = await browser.tabs.query({ windowId: ctx.windowId, pinned: false });
-          await browser.tabs.remove(tabs.filter((t) => t.id !== ctx.activeTabId).map((t) => t.id!));
+          await browser.tabs.remove(tabs.filter((t) => t.id !== ctx.activeTabId && !(t as any).hidden).map((t) => t.id!));
           return {};
         }
-        const ids = a.match ? (await matchTabs(a.match)).map((t) => t.id!) : [(await resolveTab(a.tab))!];
-        if (!ids.length) throw new Error(`No tabs match "${a.match}"`);
+        const ids = await tabsFor(a);
+        if (!ids.length) throw new Error(`No tabs match "${a.match ?? a.tab}"`);
         await browser.tabs.remove(ids);
         return { text: `closed ${ids.length}` };
       }
@@ -160,7 +223,7 @@ export async function runDag(dag: Dag, ctx: RunCtx): Promise<Map<string, NodeOut
       }
       case 'reload': case 'back': case 'forward': case 'duplicate':
       case 'pin': case 'unpin': case 'mute': case 'unmute': {
-        const ids = a.match ? (await matchTabs(a.match)).map((t) => t.id!) : [(await resolveTab(a.tab))!];
+        const ids = await tabsFor(a);
         await Promise.all(ids.map((id) => {
           switch (a.action) {
             case 'reload': return browser.tabs.reload(id);
@@ -179,7 +242,6 @@ export async function runDag(dag: Dag, ctx: RunCtx): Promise<Map<string, NodeOut
         const tabs = await matchTabs(a.match);
         if (!tabs.length) throw new Error(`No tabs match "${a.match}"`);
         if (isFirefox || !(browser.tabs as any).group) {
-          // Gecko/Zen: no tabGroups API for extensions; move matches together instead.
           await browser.tabs.move(tabs.map((t) => t.id!), { windowId: ctx.windowId, index: -1 });
         } else {
           const gid = await (browser.tabs as any).group({ tabIds: tabs.map((t) => t.id!), createProperties: { windowId: ctx.windowId } });
@@ -189,8 +251,46 @@ export async function runDag(dag: Dag, ctx: RunCtx): Promise<Map<string, NodeOut
       }
       case 'wait_load': {
         const id = await resolveTab(a.tab);
-        await waitLoad(id!);
+        if (id !== undefined) await waitLoad(id);
         return { tabId: id };
+      }
+      case 'click': {
+        const tab = (await resolveTab(a.tab))!;
+        const refs = (a.ids ?? (a.target !== undefined ? [a.target] : [])) as ElRef[];
+        if (!refs.length) throw new Error('click without ids');
+        if (refs.length === 1 && !isIdRef(refs[0])) {
+          // Text target from the deterministic router ("click Send")
+          await ensureContent(tab);
+          await toFrame(tab, 0, { type: 'click-text', text: String(refs[0]) });
+          return { tabId: tab };
+        }
+        // Group by tab+frame: clicks inside one frame run in order; different frames/tabs in parallel.
+        const groups = new Map<string, { tabId: number; frameId: number; ids: number[] }>();
+        for (const r of refs) {
+          const p = parseEl(r, tab);
+          const k = `${p.tabId}:${p.frameId}`;
+          if (!groups.has(k)) groups.set(k, { tabId: p.tabId, frameId: p.frameId, ids: [] });
+          groups.get(k)!.ids.push(p.local);
+        }
+        await Promise.all([...groups.values()].map(async (g) => {
+          await ensureContent(g.tabId);
+          await toFrame(g.tabId, g.frameId, { type: 'click', ids: g.ids });
+        }));
+        return { tabId: tab };
+      }
+      case 'type': case 'select': {
+        const tab = (await resolveTab(a.tab))!;
+        const p = parseEl(a.el ?? (a as any).target, tab);
+        await ensureContent(p.tabId);
+        if (a.action === 'type') await toFrame(p.tabId, p.frameId, { type: 'type', id: p.local, text: subst(a.text), submit: !!a.submit });
+        else await toFrame(p.tabId, p.frameId, { type: 'select', id: p.local, option: a.option });
+        return { tabId: p.tabId };
+      }
+      case 'key': case 'scroll': case 'hints': {
+        const tab = (await resolveTab(a.tab))!;
+        await ensureContent(tab);
+        await toFrame(tab, 0, { ...a, type: a.action });
+        return { tabId: tab };
       }
       case 'extract': {
         const id = await resolveTab(a.tab);
@@ -200,64 +300,12 @@ export async function runDag(dag: Dag, ctx: RunCtx): Promise<Map<string, NodeOut
         const [r] = await browser.scripting.executeScript({ target: { tabId: id }, func: () => (window as any).__tenfingersExtract as string });
         return { tabId: id, text: r?.result as string };
       }
-      case 'scroll': case 'click': case 'type': case 'hints': {
-        const id = await resolveTab(a.tab);
-        if (id === undefined) throw new Error('No tab to act on');
-        if (id !== ctx.activeTabId) await waitLoad(id);
-        const payload: Record<string, unknown> = { type: a.action };
-        if (a.action === 'scroll') payload.direction = a.direction;
-        if (a.action === 'click' || a.action === 'type') payload.target = normTarget(a.target);
-        if (a.action === 'type') { payload.text = subst(a.text); payload.submit = !!a.submit; }
-        const elementOp = a.action === 'click' || a.action === 'type';
-        let data: string | undefined;
-        // Element may not exist yet (dialog opening, SPA render): retry for ~2.5s.
-        for (let tries = 0; ; tries++) {
-          try { data = await toContent<string>(id, payload, elementOp); break; }
-          catch (e) { if (!elementOp || tries >= 8 || ctx.signal?.aborted) throw e; await new Promise((r) => setTimeout(r, 300)); }
-        }
-        return { tabId: id, text: typeof data === 'string' ? data : undefined };
-      }
-      case 'synthesize': {
-        const text = await synthesize(subst(a.prompt), ctx.signal);
-        return { text };
-      }
-      default:
-        throw new Error(`Unknown action ${(a as Action).action}`);
+      case 'synthesize': return { text: await synthesize(subst(a.prompt), ctx.signal) };
+      case 'answer': return { answer: subst(a.text) };
+      case 'look': return { look: true };
+      default: throw new Error(`Unknown action ${(a as Action).action}`);
     }
   };
 
-  const start = (id: string): Promise<NodeOut> => {
-    const existing = started.get(id);
-    if (existing) return existing;
-    const node = byId.get(id);
-    if (!node) return Promise.reject(new Error(`Unknown dependency ${id}`));
-    const p = (async () => {
-      await Promise.all((node.depends_on ?? []).map(start));
-      if (ctx.signal?.aborted) throw new Error('aborted');
-      try {
-        const r = await exec(node);
-        out.set(id, r);
-        ctx.onNodeDone?.(id, true, r.text);
-        return r;
-      } catch (e) {
-        ctx.onNodeDone?.(id, false, (e as Error).message);
-        throw e;
-      }
-    })();
-    started.set(id, p);
-    return p;
-  };
-
-  const results = await Promise.allSettled(dag.nodes.map((n) => start(n.id)));
-  const failed = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
-  if (failed && results.every((r) => r.status === 'rejected')) throw failed.reason;
-  return out;
+  return exec(n);
 }
-
-function normTarget(t: Target): { index?: number; text?: string } {
-  if (typeof t === 'number') return { index: t };
-  if (typeof t === 'string') return /^\d+$/.test(t) ? { index: Number(t) } : { text: t };
-  return t ?? {};
-}
-
-export type { IndexedEl };
