@@ -35,7 +35,7 @@ export function parseJson(out: string): any {
 }
 
 const ACTIONS = new Set(['navigate', 'search', 'close', 'activate', 'reload', 'back', 'forward', 'duplicate', 'pin', 'unpin',
-  'mute', 'unmute', 'reopen', 'group', 'scroll', 'click', 'type', 'select', 'key', 'extract', 'synthesize', 'answer', 'look', 'hints', 'wait_load', 'wait', 'drag']);
+  'mute', 'unmute', 'reopen', 'group', 'scroll', 'click', 'type', 'select', 'key', 'extract', 'synthesize', 'answer', 'look', 'hints', 'wait_load', 'wait', 'drag', 'media', 'sleep']);
 /** "[42]" / " 42 " → "42"; "t19:45" kept. With `loose`, a letter prefix is also dropped ("n150" → "150"). */
 const cleanRef = (v: unknown, loose = false) => {
   const str = String(v ?? '').trim().replace(/^\[|\]$/g, '');
@@ -64,7 +64,7 @@ export function normalizeNode(raw: any, index: number): any {
       // {"navigate":"https://.."} / {"answer":"hi"} / {"search":"cats"}: the value is the main argument.
       if (v && typeof v === 'object' && !Array.isArray(v)) n = { ...n, ...v, action: key };
       else {
-        const main: Record<string, string> = { navigate: 'url', search: 'query', answer: 'text', synthesize: 'prompt', key: 'key', activate: 'tab', wait: 'for', extract: 'tab', scroll: 'direction' };
+        const main: Record<string, string> = { navigate: 'url', search: 'query', answer: 'text', synthesize: 'prompt', key: 'key', activate: 'tab', wait: 'for', extract: 'tab', scroll: 'direction', sleep: 'seconds' };
         n.action = key;
         if (Array.isArray(v) && key === 'click') n.ids = v;
         else if (v !== true && main[key]) n[main[key]] ??= v;

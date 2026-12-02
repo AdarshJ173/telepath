@@ -1,6 +1,7 @@
 import { snapshot, idOf, isInteractive } from '../lib/snapshot';
 import { makeActions } from '../lib/actions';
 import { Ui } from '../lib/ui';
+import { mainMedia, mediaState, controlMedia } from '../lib/media';
 import type { UiState } from '../lib/types';
 
 export default defineContentScript({
@@ -116,6 +117,18 @@ export default defineContentScript({
         case 'click-text': return reply(() => click(clickText(msg.text)));
         case 'wait': return reply(() => waitFor(msg.for, msg.gone, msg.ms ?? 8000));
         case 'drag': return reply(() => drag(get(msg.id), msg.points));
+        case 'media': return reply(() => controlMedia(msg));
+        // Cheap state probe used while sleeping: no snapshot, no LLM.
+        case 'probe': return reply(() => {
+          const m = mainMedia();
+          const text = msg.for || msg.gone ? (document.body?.innerText ?? '').toLowerCase() : '';
+          return {
+            url: location.href,
+            media: m ? mediaState(m) : null,
+            found: msg.for ? text.includes(String(msg.for).toLowerCase()) : undefined,
+            gone: msg.gone ? !text.includes(String(msg.gone).toLowerCase()) : undefined,
+          };
+        });
         case 'type': return reply(() => type(get(msg.id), msg.text, msg.submit));
         case 'select': return reply(() => {
           const el = get(msg.id) as HTMLSelectElement;

@@ -1,3 +1,4 @@
+import { mediaLines } from './media';
 // Serializes the live page into compact, model-readable text: headings, readable text and
 // every interactive element as `[id] role "label" {state}`, in document order.
 // IDs are stable per element for the life of the page (WeakMap), so they survive re-renders.
@@ -205,5 +206,6 @@ export function snapshot(opts: SnapOpts): string {
   walk(document.body ?? document.documentElement, false, false);
   flush();
   if (truncated) lines.push('… (page truncated; scroll or ask to look further)');
-  return lines.join('\n');
+  const media = mediaLines();
+  return (media.length ? media.join('\n') + '\n' : '') + lines.join('\n');
 }

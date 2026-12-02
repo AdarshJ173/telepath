@@ -20,7 +20,7 @@ export default defineBackground({ persistent: true, main() {
   let errorUntil = 0;
   let lastText = '';           // transcript / status for the full UI
   let lastAnswer = '';
-  let stage: 'idle' | 'hearing' | 'transcribing' | 'planning' | 'acting' = 'idle';
+  let stage: 'idle' | 'hearing' | 'transcribing' | 'planning' | 'acting' | 'sleeping' = 'idle';
   const setStage = (st: typeof stage) => { if (stage !== st) { stage = st; pushUi(); } };
   let lastNormalWindow: number | undefined;
   let textWindowId: number | undefined;
@@ -52,8 +52,9 @@ export default defineBackground({ persistent: true, main() {
       : stage === 'transcribing' ? 'connecting'
       : stage === 'planning' ? 'solving'
       : stage === 'acting' ? 'working'
+      : stage === 'sleeping' ? 'breathing'
       : busy ? 'searching' : 'breathing';
-    return { level: uiLevel, phase, orb, text: lastText || undefined, answer: lastAnswer || undefined };
+    return { level: uiLevel, phase, orb, text: lastText || undefined, answer: lastAnswer || undefined, until: stage === 'sleeping' ? sleepUntil : undefined };
   }
   async function pushUi() {
     const s = await uiState();
@@ -469,6 +470,32 @@ export default defineBackground({ persistent: true, main() {
     return s && s.tabId === tabId && Date.now() - s.at < 15000 ? s.p : undefined;
   }
 
+  // ================= time =================
+  // Free "time tool": the clock is stated on every turn, so the model never spends a call asking for it.
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  function nowLine(taskStart: number, slept: number) {
+    const d = new Date();
+    const off = -d.getTimezoneOffset();
+    const utc = `UTC${off >= 0 ? '+' : '-'}${String(Math.floor(Math.abs(off) / 60)).padStart(2, '0')}:${String(Math.abs(off) % 60).padStart(2, '0')}`;
+    const run = Math.round((Date.now() - taskStart) / 1000);
+    return `NOW: ${d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })} ${d.toLocaleTimeString('en-GB', { hour12: false })} (${tz}, ${utc}); task running ${run}s${slept ? ` (${Math.round(slept / 1000)}s of it asleep)` : ''}\n`;
+  }
+  let sleepTicker: ReturnType<typeof setInterval> | undefined;
+  let sleepUntil: number | undefined;
+  function onSleep(until: number | undefined, reason?: string) {
+    clearInterval(sleepTicker);
+    sleepUntil = until;
+    if (until === undefined) { if (stage === 'sleeping') setStage('acting'); return; }
+    const show = () => {
+      const left = Math.max(0, Math.round((until - Date.now()) / 1000));
+      lastText = `Sleeping ${left >= 60 ? `${Math.floor(left / 60)}m ${left % 60}s` : `${left}s`}${reason ? ` · ${reason}` : ''}`;
+      pushUi();
+    };
+    stage = 'sleeping'; show();
+    log('sleep', `up to ${Math.round((until - Date.now()) / 1000)}s`, reason ?? '');
+    sleepTicker = setInterval(show, 15000);
+  }
+
   // ================= the agent loop =================
   async function runCommand(text: string, signal: AbortSignal): Promise<string | undefined> {
     const tab = await focusedTab();
@@ -496,9 +523,10 @@ export default defineBackground({ persistent: true, main() {
     let actionTurns = 0, verifying = false, verified = 0;
     let lastCtx = '', stall = 0;
     const started = Date.now();
+    let slept = 0; // sleeping is free: it never counts against the active-time budget
     for (let turn = 1; turn <= MAX_TURNS; turn++) {
       if (signal.aborted) throw new Error('aborted');
-      if (Date.now() - started > TASK_BUDGET_MS) break;
+      if (Date.now() - started - slept > TASK_BUDGET_MS) break;
       const cur = (await focusedTab()) ?? tab;
       const { ctx, panes } = turn === 1 ? await liveContext(cur) : await buildContext(cur);
       const sparse = panes.length === 0 || /\(canvas:/.test(ctx) && ctx.length < 1500;
@@ -506,7 +534,7 @@ export default defineBackground({ persistent: true, main() {
       const results: string[] = [];
       setStage('planning');
       const runner = new DagRunner({
-        activeTabId: cur?.id ?? -1, windowId: cur?.windowId ?? windowId, signal,
+        activeTabId: cur?.id ?? -1, windowId: cur?.windowId ?? windowId, signal, onSleep,
         onNodeDone: (id, ok, info) => results.push(`${id}: ${ok ? 'ok' + (info ? ` (${String(info).slice(0, 120)})` : '') : 'FAILED - ' + info}`),
       });
       // Actions start executing while the model is still streaming the rest of the plan.
@@ -516,9 +544,9 @@ export default defineBackground({ persistent: true, main() {
       if (turn > 1) history += `→ after turn ${turn - 1}: the page ${pageChanged ? 'CHANGED' : 'did NOT change'}.\n`;
       stall = pageChanged ? 0 : stall + 1; lastCtx = pageSig;
       if (stall >= 4) throw new Error('stuck: the page stopped changing');
-      const head = (goal ? `GOAL: ${goal}\n` : '') + (expect ? `LAST EXPECTATION: ${expect}\n` : '')
+      const head = nowLine(started, slept) + (goal ? `GOAL: ${goal}\n` : '') + (expect ? `LAST EXPECTATION: ${expect}\n` : '')
         + (verifying ? `VERIFY NOW: you said the task is done. Check the page above against GOAL. If it is truly achieved return {"nodes":[],"done":true}. If not, continue with the next steps (done:false).\n` : '')
-        + (turn > 3 ? `(turn ${turn}, ${Math.round((Date.now() - started) / 1000)}s elapsed)\n` : '');
+        + (turn > 3 ? `(turn ${turn})\n` : '');
       const dag: Dag = await planStep(text, ctx, head + history, shot, signal, (n) => { setStage('acting'); runner.add(n); });
       if (dag.goal && !goal) goal = String(dag.goal).slice(0, 300);
       expect = dag.expect ? String(dag.expect).slice(0, 200) : '';
@@ -526,6 +554,9 @@ export default defineBackground({ persistent: true, main() {
       for (const n of dag.nodes) runner.add(n); // anything the stream parser missed
       const out = await runner.finish();
       if (signal.aborted) throw new Error('aborted');
+      const sleptNow = [...out.values()].reduce((a, o: NodeOut) => a + (o.slept ?? 0), 0);
+      slept += sleptNow;
+      if (sleptNow) { stall = 0; lastCtx = ''; } // the world moved on while we slept
       log('plan', `turn ${turn}`, JSON.stringify({ nodes: dag.nodes, done: dag.done }).slice(0, 600), '→', results.join('; '));
       if (!dag.nodes.length) {
         if (dag.done === true || retriedEmpty) { if (wasVerifying) log('plan', 'goal verified'); return dag.say ?? answer; }
@@ -543,7 +574,7 @@ export default defineBackground({ persistent: true, main() {
       const sig = JSON.stringify(dag.nodes.map(({ id, ...rest }: any) => rest));
       // Same step again is fine while it keeps changing the page (scroll until found, "next" in a carousel).
       // Same step on an unchanged page, or the same failure, is a loop.
-      if (sig === lastSig && (anyFailed || !pageChanged)) {
+      if (sig === lastSig && !sleptNow && (anyFailed || !pageChanged)) {
         if (++repeats >= 2) throw new Error(`stuck: ${results.find((r) => r.includes('FAILED'))?.replace(/^.*FAILED - /, '') ?? 'repeating the same step'}`);
         history += `NOTE: you repeated the exact same action${anyFailed ? ' and it failed again' : ''}. If the goal is already met, return done:true. Otherwise do something DIFFERENT (another element, look, or answer).\n`;
       } else repeats = 0;

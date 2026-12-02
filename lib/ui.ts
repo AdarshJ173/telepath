@@ -21,6 +21,12 @@ const CSS = `
 
 /* Minimal: just the orb. No background, no border, nothing else. */
 .orb { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); }
+/* Countdown laid OVER the orb (separate layer, the orb's drawing is untouched). Sized to stay inside it. */
+.orb .timer { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none;
+  font: 600 7.5px/1 ui-rounded, system-ui, sans-serif; font-variant-numeric: tabular-nums; letter-spacing: -.2px;
+  color: #18181b; text-shadow: 0 0 2px rgba(255,255,255,.95), 0 0 1px rgba(255,255,255,.95); }
+.orb .timer.dark { color: #fafafa; text-shadow: 0 0 2px rgba(0,0,0,.9), 0 0 1px rgba(0,0,0,.9); }
+.orb .timer.long { font-size: 6.5px; letter-spacing: -.3px; }
 
 .full { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); width: min(620px, calc(100vw - 32px)); }
 .pill { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 14px 0 10px; border-radius: 20px;
@@ -55,6 +61,8 @@ export class Ui {
   private textBox?: HTMLElement;
   private orb?: Orb;
   private answerTimer?: ReturnType<typeof setTimeout>;
+  private countdown?: ReturnType<typeof setInterval>;
+  private until?: number;
   private mode = '';
 
   constructor() {
@@ -85,7 +93,9 @@ export class Ui {
         this.status.appendChild(wrap);
         this.orb.start();
       }
-      this.orb!.set(s.orb ?? 'breathing', { dark: this.dark(), tint });
+      const dark = this.dark();
+      this.orb!.set(s.orb ?? 'breathing', { dark, tint });
+      this.setCountdown(s.until, dark);
     } else {
       if (this.useMode('full')) {
         this.orb = new Orb(ORB_INLINE);
@@ -112,7 +122,28 @@ export class Ui {
     this.mode = m;
     return true;
   }
-  private clearStatus() { this.orb?.stop(); this.orb = undefined; this.status.innerHTML = ''; this.mode = ''; }
+  /** Live sleep countdown inside the minimal orb; ticks locally once a second. */
+  private setCountdown(until: number | undefined, dark: boolean) {
+    const wrap = this.status.querySelector('.orb');
+    let el = wrap?.querySelector('.timer') as HTMLElement | null;
+    if (!until || !wrap || until <= Date.now()) { clearInterval(this.countdown); this.countdown = undefined; this.until = undefined; el?.remove(); return; }
+    if (!el) { el = document.createElement('div'); el.className = 'timer'; wrap.appendChild(el); }
+    el.classList.toggle('dark', dark);
+    if (this.until === until && this.countdown) return;
+    this.until = until;
+    clearInterval(this.countdown);
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      const h = Math.floor(left / 3600), m = Math.floor((left % 3600) / 60), x = left % 60;
+      // Fits a 28px orb: "42", "3:07", "12:45", "1h05"
+      const txt = h ? `${h}h${String(m).padStart(2, '0')}` : m ? `${m}:${String(x).padStart(2, '0')}` : `${x}`;
+      if (el!.textContent !== txt) { el!.textContent = txt; el!.classList.toggle('long', txt.length > 4); }
+      if (!left) { clearInterval(this.countdown); this.countdown = undefined; }
+    };
+    tick();
+    this.countdown = setInterval(tick, 1000);
+  }
+  private clearStatus() { clearInterval(this.countdown); this.countdown = undefined; this.until = undefined; this.orb?.stop(); this.orb = undefined; this.status.innerHTML = ''; this.mode = ''; }
   private cleanup() { if (!this.textBox && !this.status.innerHTML) this.host.remove(); }
 
   /** One-shot text capsule, focused immediately. Enter sends, Shift+Enter newline, Esc cancels. */

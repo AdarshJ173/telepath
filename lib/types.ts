@@ -26,7 +26,9 @@ export type Action =
   | { action: 'hints'; tab?: TabRef }
   | { action: 'wait_load'; tab?: TabRef }
   | { action: 'wait'; tab?: TabRef; for?: string; gone?: string; ms?: number }
-  | { action: 'drag'; tab?: TabRef; el: ElRef; points: [number, number][] };
+  | { action: 'drag'; tab?: TabRef; el: ElRef; points: [number, number][] }
+  | { action: 'media'; tab?: TabRef; play?: boolean; rate?: number; seek?: number | string; mute?: boolean }
+  | { action: 'sleep'; tab?: TabRef; seconds: number; until?: 'media_end' | 'media_stop' | 'navigate'; for?: string; gone?: string; reason?: string };
 
 export type DagNode = Action & { id: string; depends_on?: string[] };
 export interface Dag { nodes: DagNode[]; say?: string; done?: boolean; /** success criteria, stated on turn 1 */ goal?: string; /** what the page should show after these nodes */ expect?: string; /** router plan: on failure hand the command to the agent */ fallback?: boolean }
@@ -35,6 +37,8 @@ export type UiLevel = 'full' | 'minimal' | 'dot';
 
 /** What the on-page indicator should show. */
 export interface UiState {
+  /** While sleeping: wake time (ms epoch). The orb shows a live countdown. */
+  until?: number;
   level: UiLevel;
   /** off = hidden; listening = green; busy = yellow; error = red */
   phase: 'off' | 'listening' | 'busy' | 'error';

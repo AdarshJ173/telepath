@@ -12,9 +12,11 @@ export interface RunCtx {
   windowId: number;
   signal?: AbortSignal;
   onNodeDone?: (id: string, ok: boolean, info?: string) => void;
+  /** Sleep started/updated: wake time (ms epoch) and why; undefined = awake again. */
+  onSleep?: (until: number | undefined, reason?: string) => void;
 }
 
-export interface NodeOut { tabId?: number; text?: string; answer?: string; look?: boolean }
+export interface NodeOut { tabId?: number; text?: string; answer?: string; look?: boolean; slept?: number }
 
 // ---------- tab matching ----------
 export function hostOf(u?: string) { try { return new URL(u!).hostname.replace(/^www\./, ''); } catch { return ''; } }
@@ -107,6 +109,8 @@ export class DagRunner {
     const id = String(n.id ?? `auto${this.byId.size}`);
     n.id = id;
     if (this.byId.has(id)) return;
+    // A sleep always follows everything planned before it in the turn (play at 2x, THEN sleep), never races it.
+    if (n.action === 'sleep') n.depends_on = [...new Set([...(n.depends_on ?? []), ...this.byId.keys()])];
     this.byId.set(id, n);
     this.arrive.get(id)?.();
     this.start(id);
@@ -294,6 +298,57 @@ async function execNode(n: DagNode, ctx: RunCtx, out: Map<string, NodeOut>): Pro
         await ensureContent(tab);
         const r = await toFrame(tab, 0, { type: 'wait', for: a.for, gone: a.gone, ms });
         return { tabId: tab, text: String(r ?? '') };
+      }
+      case 'media': {
+        // Try every frame: the player may live in an embed. First frame that has media wins.
+        const tab = (await resolveTab(a.tab))!;
+        await ensureContent(tab);
+        let last: unknown;
+        for (const f of await frameIds(tab)) {
+          try { return { tabId: tab, text: await toFrame<string>(tab, f, { type: 'media', play: a.play, rate: a.rate, seek: a.seek, mute: a.mute }) }; }
+          catch (e) { last = e; }
+        }
+        throw last ?? new Error('no audio/video on this page');
+      }
+      case 'sleep': {
+        // Zero-token wait. Probes the page every few seconds (no snapshot, no LLM) and wakes early when the
+        // condition is met, the media stops, the page navigates, or the user halts. Long-lived timers are
+        // chunked so an MV3 service worker stays alive (every extension API call resets its idle timer).
+        const secs = Math.min(Math.max(Number(a.seconds) || 0, 1), 4 * 3600);
+        const tab = await resolveTab(a.tab);
+        const start = Date.now(), until = start + secs * 1000;
+        const reason = a.reason ?? (a.until ? `until ${a.until}` : a.for ? `until "${a.for}"` : '');
+        ctx.onSleep?.(until, reason);
+        let why = 'time is up', startUrl: string | undefined, sawPlaying = false;
+        try {
+          while (Date.now() < until) {
+            if (ctx.signal?.aborted) throw new Error('aborted');
+            await new Promise((r) => setTimeout(r, Math.min(until - Date.now(), a.until || a.for || a.gone ? 3000 : 15000)));
+            if (tab === undefined) continue;
+            let p: any;
+            try {
+              p = await Promise.race([toFrame<any>(tab, 0, { type: 'probe', for: a.for, gone: a.gone }), new Promise((r) => setTimeout(() => r(null), 2000))]);
+            } catch {
+              try { await browser.tabs.get(tab); } catch { why = 'the tab was closed'; break; }
+              continue; // page mid-navigation
+            }
+            if (!p) continue;
+            startUrl ??= p.url;
+            if (p.found) { why = `"${a.for}" appeared`; break; }
+            if (p.gone) { why = `"${a.gone}" is gone`; break; }
+            if (a.until === 'navigate' && p.url !== startUrl) { why = 'the page navigated'; break; }
+            if (p.url !== startUrl && a.until !== 'navigate') { why = `the page changed to ${p.url}`; break; }
+            const m = p.media;
+            if (m && !m.paused) sawPlaying = true;
+            if (a.until === 'media_end' || a.until === 'media_stop') {
+              if (!m) { why = 'the media disappeared'; break; }
+              if (m.ended || (isFinite(m.dur) && m.dur - m.t < 0.8)) { why = 'the media ended'; break; }
+              if (m.paused && (sawPlaying || Date.now() - start > 6000)) { why = `the media paused at ${Math.round(m.t)}s of ${Math.round(m.dur)}s (ad, prompt or user?)`; break; }
+            }
+          }
+        } finally { ctx.onSleep?.(undefined); }
+        const slept = Date.now() - start;
+        return { tabId: tab, slept, text: `slept ${Math.round(slept / 1000)}s, woke because ${why}` };
       }
       case 'drag': {
         const tab = (await resolveTab(a.tab))!;
