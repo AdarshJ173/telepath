@@ -6,7 +6,9 @@ import type { UiState } from '../lib/types';
 export default defineContentScript({
   matches: ['<all_urls>'],
   allFrames: true,
-  runAt: 'document_idle',
+  // document_start: our key listener must be registered before the page's own scripts so that
+  // Telepath's shortcuts win over site shortcuts (Instagram, YouTube, Docs...).
+  runAt: 'document_start',
   main() {
     const w = window as any;
     if (w.__tenfingers) return; // guard against double injection
@@ -57,15 +59,33 @@ export default defineContentScript({
       setTimeout(() => addEventListener('keydown', onKey, true), 50);
     }
 
-    // ---------- hotkey chord: Ctrl+Shift+Space, then T → text capsule ----------
+    // ---------- shortcuts: Telepath wins over the page ----------
+    // Ctrl+Shift+Space        toggle listening
+    // Ctrl+Shift+Space then T  (T within 1.6 s, with or without Ctrl+Shift still held) → text capsule
+    // Alt+Shift+T             text capsule
+    // We stop the page from ever seeing these keys. We do NOT preventDefault the Space press, so the
+    // browser's own extension command still fires; the background de-duplicates the two signals.
     let chordUntil = 0;
-    addEventListener('keydown', (e) => {
-      if (Date.now() < chordUntil && (e.code === 'KeyT' || e.key.toLowerCase() === 't')) {
-        e.preventDefault(); e.stopImmediatePropagation();
-        chordUntil = 0;
-        browser.runtime.sendMessage({ type: 'text-chord' });
+    const isSpaceCombo = (e: KeyboardEvent) => e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.code === 'Space' || e.key === ' ');
+    const isT = (e: KeyboardEvent) => e.code === 'KeyT' || e.key.toLowerCase() === 't';
+    const onKey = (e: KeyboardEvent) => {
+      if (!isTop && e.type === 'keydown' && isSpaceCombo(e)) { e.stopImmediatePropagation(); browser.runtime.sendMessage({ type: 'page-hotkey', kind: 'listen' }); return; }
+      if (isSpaceCombo(e)) {
+        e.stopImmediatePropagation();
+        if (e.type === 'keydown' && !e.repeat) { chordUntil = Date.now() + 1600; browser.runtime.sendMessage({ type: 'page-hotkey', kind: 'listen' }); }
+        return;
       }
-    }, true);
+      if (Date.now() < chordUntil && isT(e)) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        if (e.type === 'keydown') { chordUntil = 0; browser.runtime.sendMessage({ type: 'text-chord' }); }
+        return;
+      }
+      if (e.altKey && e.shiftKey && !e.ctrlKey && isT(e)) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        if (e.type === 'keydown' && !e.repeat) browser.runtime.sendMessage({ type: 'page-hotkey', kind: 'text' });
+      }
+    };
+    for (const t of ['keydown', 'keypress', 'keyup'] as const) window.addEventListener(t, onKey, true);
 
     function openText() {
       getUi().openText((text) => browser.runtime.sendMessage({ type: 'text', text }));
@@ -122,7 +142,7 @@ export default defineContentScript({
         case 'hints': return reply(() => hints());
         // ---- UI (top frame only) ----
         case 'ui': if (isTop) getUi().render(msg.state as UiState); sendResponse({ ok: true }); return;
-        case 'hotkey': if (isTop) chordUntil = Date.now() + 1600; sendResponse({ ok: true }); return;
+        case 'hotkey': if (isTop) chordUntil = Math.max(chordUntil, Date.now() + 1600); sendResponse({ ok: true }); return;
         case 'open-text': if (isTop) openText(); sendResponse({ ok: true }); return;
       }
     });

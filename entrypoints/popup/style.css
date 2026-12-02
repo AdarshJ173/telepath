@@ -41,3 +41,15 @@ input:focus, select:focus { outline: 2px solid var(--acc); outline-offset: 0; bo
 .row { display: flex; align-items: center; gap: 10px; }
 .ghost { border: 1px solid var(--line); background: transparent; color: var(--fg); border-radius: 8px; padding: 6px 10px; font: inherit; cursor: pointer; }
 #msg { color: var(--g); font-size: 11.5px; }
+
+.fix { display: grid; gap: 6px; }
+.primary { border: 0; border-radius: 10px; padding: 9px 12px; font: inherit; font-weight: 700; color: #fff; cursor: pointer;
+  background: linear-gradient(90deg, #ff7a1a, #ff2d78 55%, #7b2ff7); }
+.primary:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.fix .hint { margin: 0; }
+.out { margin: 0; font-size: 11.5px; color: var(--g); white-space: pre-line; }
+.out:empty { display: none; }
+.log { margin: 8px 0 0; max-height: 120px; overflow: auto; font: 10px/1.4 ui-monospace, monospace; color: var(--mut);
+  background: #08080b; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; white-space: pre-wrap; word-break: break-all; }
+.log:empty { display: none; }
+#logMsg { color: var(--g); font-size: 11.5px; }

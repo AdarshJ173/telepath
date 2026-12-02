@@ -8,6 +8,12 @@
   <button id="listen" class="listen" aria-pressed="false"><span class="led"></span><span id="listenLbl">Start listening</span></button>
 </header>
 
+<section class="fix">
+  <button id="fixAll" class="primary">Fix everything</button>
+  <p class="hint">Resets Telepath's shortcuts, takes Ctrl+Shift+Space and Alt+Shift+T over from websites, and sets up the microphone once.</p>
+  <p id="fixOut" class="out"></p>
+</section>
+
 <section>
   <h2>Indicator</h2>
   <div class="levels" role="radiogroup">
@@ -35,6 +41,12 @@
   <label class="field">Speech to text<input id="sttModel"></label>
   <label class="field">OpenRouter key <small>(blank = the key built in from .env)</small><input id="apiKey" type="password" autocomplete="off"></label>
   <div class="row"><button id="mic" class="ghost">Set up microphone</button><span id="msg"></span></div>
+</section>
+
+<section>
+  <h2>Debug</h2>
+  <div class="row"><button id="copyLog" class="ghost">Copy debug log</button><button id="clearLog" class="ghost">Clear</button><span id="logMsg"></span></div>
+  <pre id="logTail" class="log"></pre>
 </section>
 <script type="module" src="./main.ts"></script>
 </body></html>

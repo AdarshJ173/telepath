@@ -6,7 +6,7 @@
 // - Resamples with a proper anti-aliasing average (naive decimation folds noise into the speech band
 //   and is a big source of garbage transcripts).
 
-export interface VadOpts { onUtterance: (wavBase64: string) => void; onSpeech?: (speaking: boolean) => void; onLevel?: (level: number) => void }
+export interface VadOpts { onUtterance: (wavBase64: string) => void; onSpeech?: (speaking: boolean) => void; onLevel?: (level: number) => void; onTrace?: (msg: string) => void }
 
 const FRAME = 2048;
 const PREROLL_MS = 350, HANGOVER_MS = 750, MIN_SPEECH_MS = 300, MAX_MS = 20000, START_MS = 120;
@@ -31,6 +31,11 @@ export class Vad {
     v.proc = v.ac.createScriptProcessor(FRAME, 1, 1);
     v.src.connect(v.hp); v.hp.connect(v.proc);
     const sink = v.ac.createGain(); sink.gain.value = 0; v.proc.connect(sink); sink.connect(v.ac.destination);
+    // Autoplay policies can start/leave the context suspended in a background page; keep it running.
+    v.ac.onstatechange = () => { o.onTrace?.(`audio context ${v.ac.state}`); if (v.ac.state === 'suspended' && !v.paused) v.ac.resume().catch(() => {}); };
+    const keepAlive = setInterval(() => { if (v.ac.state === 'closed') clearInterval(keepAlive); else if (v.ac.state === 'suspended' && !v.paused) v.ac.resume().catch(() => {}); }, 1000);
+    const track = v.stream.getAudioTracks()[0];
+    o.onTrace?.(`opened "${track?.label}" @ ${v.ac.sampleRate} Hz, ctx ${v.ac.state}`);
     v.run(o);
     return v;
   }
@@ -63,6 +68,7 @@ export class Vad {
         above = voiced ? above + 1 : 0;
         if (above * frameMs >= START_MS) {
           speaking = true; rec = [...pre]; voicedMs = above * frameMs; silentMs = 0; totalMs = rec.length * frameMs;
+          o.onTrace?.(`speech start (rms ${rms.toFixed(3)}, floor ${floor.toFixed(4)})`);
           o.onSpeech?.(true);
         }
         return;
@@ -72,13 +78,14 @@ export class Vad {
       if (silentMs >= HANGOVER_MS || totalMs >= MAX_MS) {
         speaking = false; above = 0; pre.length = 0;
         o.onSpeech?.(false);
+        o.onTrace?.(`speech end: ${Math.round(totalMs)}ms total, ${Math.round(voicedMs)}ms voiced${voicedMs >= MIN_SPEECH_MS ? '' : ' (too short, dropped)'}`);
         if (voicedMs >= MIN_SPEECH_MS) o.onUtterance(toWav16k(rec, rate));
         rec = [];
       }
     };
   }
 
-  private paused = false;
+  paused = false;
   /** Keep the device open but stop listening (no re-prompt needed to resume). */
   pause() { this.paused = true; this.stream?.getAudioTracks().forEach((t) => (t.enabled = false)); }
   resume() { this.paused = false; this.stream?.getAudioTracks().forEach((t) => (t.enabled = true)); }

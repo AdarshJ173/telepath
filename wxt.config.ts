@@ -16,7 +16,7 @@ export default defineConfig({
     name: 'Telepath',
     description: 'Your browser, at the speed of speech. Voice-first, parallel, millisecond browser control.',
     permissions: [
-      'tabs', 'scripting', 'storage', 'sessions', 'activeTab', 'webNavigation',
+      'tabs', 'scripting', 'storage', 'sessions', 'activeTab', 'webNavigation', 'clipboardWrite',
       ...(browser === 'firefox' ? ['tabHide'] : ['tabGroups', 'offscreen']),
     ],
     host_permissions: ['<all_urls>'],

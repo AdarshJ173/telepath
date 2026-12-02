@@ -47,5 +47,42 @@ const say = (t: string) => { msg.textContent = t; setTimeout(() => { if (msg.tex
     paint(on);
   };
 
+  // ---- one button: shortcuts + mic ----
+  $('fixAll').onclick = async () => {
+    const out = $('fixOut'); const lines: string[] = [];
+    const cmds: any = (browser as any).commands;
+    const want: Record<string, string> = { 'toggle-listening': 'Ctrl+Shift+Space', 'text-input': 'Alt+Shift+T' };
+    if (cmds?.update) {
+      for (const [name, shortcut] of Object.entries(want)) {
+        try { await cmds.update({ name, shortcut }); lines.push(`✓ ${shortcut} → Telepath`); }
+        catch (e) { lines.push(`✗ ${shortcut}: ${(e as Error).message}`); }
+      }
+    } else {
+      // Chromium doesn't allow extensions to set their own shortcuts; open the page where it takes one click.
+      browser.tabs.create({ url: 'chrome://extensions/shortcuts' });
+      lines.push('Opened the shortcuts page: set Ctrl+Shift+Space and Alt+Shift+T for Telepath (scope: Global or Chrome).');
+    }
+    lines.push('✓ Websites can no longer intercept these keys (Telepath registers first on every page).');
+    out.textContent = lines.join('\n') + '\nSetting up the microphone…';
+    const r = await browser.runtime.sendMessage({ type: 'set-listening', on: true });
+    paint(true);
+    out.textContent = lines.join('\n') + (r?.ok ? '\n✓ Microphone on: Telepath is listening.' : '\nMicrophone: see the debug log below.');
+    refreshLog();
+  };
+
+  // ---- debug log ----
+  const refreshLog = async () => {
+    const r = await browser.runtime.sendMessage({ type: 'get-log' }).catch(() => ({ log: '' }));
+    $('logTail').textContent = (r?.log ?? '').split('\n').slice(-12).join('\n');
+    return r?.log ?? '';
+  };
+  refreshLog(); setInterval(refreshLog, 1500);
+  $('copyLog').onclick = async () => {
+    const text = await refreshLog();
+    await navigator.clipboard.writeText(text);
+    $('logMsg').textContent = `Copied ${text.split('\n').length} lines`;
+  };
+  $('clearLog').onclick = async () => { await browser.runtime.sendMessage({ type: 'clear-log' }); refreshLog(); };
+
   $('mic').onclick = async () => { await browser.runtime.sendMessage({ type: 'set-listening', on: true }); paint(true); };
 })();

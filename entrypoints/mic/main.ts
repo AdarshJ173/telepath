@@ -3,6 +3,7 @@
 // "stop listening" mutes the track instead of closing it, so the mic never has to be re-granted
 // from a background context (which Gecko refuses).
 import { Vad } from '../../lib/vad';
+import { log } from '../../lib/log';
 
 const grantOnly = new URLSearchParams(location.search).has('grant'); // Chrome: visible one-time grant page
 let vad: Vad | undefined;
@@ -16,6 +17,7 @@ async function open() {
   if (vad) return;
   vad = await Vad.start({
     onUtterance: (audio) => { if (wanted) send({ type: 'utterance', audio }); },
+    onTrace: (m) => log('vad', m),
     onSpeech: (speaking) => { if (wanted) send({ type: 'mic-speech', speaking }); },
     onLevel: (level) => {
       const now = performance.now();
@@ -28,6 +30,8 @@ async function open() {
 
 async function start() {
   wanted = true;
+  send({ type: 'mic-state', state: 'pending' });
+  log('micpage', 'start; visible =', document.visibilityState);
   try {
     starting ??= open().finally(() => { starting = undefined; });
     await starting;
@@ -36,6 +40,7 @@ async function start() {
     send({ type: 'mic-state', state: 'on' });
   } catch (e) {
     const name = (e as Error).name;
+    log('micpage', 'getUserMedia failed', name, (e as Error).message);
     say('Allow the microphone', 'Click Allow in the prompt (tick “Remember this decision”). This is needed only once.');
     send({ type: 'mic-state', state: name === 'NotAllowedError' || name === 'SecurityError' ? 'denied' : 'error', error: (e as Error).message });
   }
