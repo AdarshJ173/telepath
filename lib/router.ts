@@ -67,10 +67,10 @@ export function route(raw: string): Dag | null {
   if ((m = l.match(/^(?:new tab|open (?:a )?new tab)$/))) return one({ action: 'navigate', url: 'about:newtab', tab: 'new' });
   if (/^(?:reopen|restore|undo close)(?: (?:the )?(?:last )?(?:closed )?tab)?$/.test(l)) return one({ action: 'reopen' });
   if (/^close (?:all )?other tabs$/.test(l)) return one({ action: 'close', others: true });
-  if (/^close(?: this| the| current)?(?: tab)?$/.test(l)) return one({ action: 'close', tab: 'active' });
+  if (/^close(?: this| the| current| it| that)?(?: tab)?$/.test(l)) return one({ action: 'close', tab: 'active' });
 
   // "close all youtube tabs", "close youtube and reddit"
-  if ((m = c.match(/^(?:close|kill) (?:all |every )?(?:the )?(.+?)(?: tabs?)?$/i))) {
+  if ((m = c.match(/^(?:close|kill) (?:all |every )?(?:the )?(.+?) tabs?$/i)) || (m = c.match(/^(?:close|kill) (?:all |every )?(?:the )?([\w.\- ]+?)$/i))) {
     return { nodes: list(m[1]).map((x) => ({ id: id(), action: 'close', match: x }) as DagNode) };
   }
 
@@ -109,15 +109,17 @@ export function route(raw: string): Dag | null {
   if ((m = l.match(/^(?:reload|refresh) (?:all )?(.+?) tabs?$/))) return one({ action: 'reload', match: m[1] });
   if (/^duplicate(?: (?:this )?tab)?$/.test(l)) return one({ action: 'duplicate' });
 
-  if ((m = l.match(/^(pin|unpin|mute|unmute)(?: (?:this )?tab)?$/))) return one({ action: m[1] as 'pin' });
-  if ((m = l.match(/^(pin|unpin|mute|unmute) (?:all )?(.+?)(?: tabs?)?$/))) return one({ action: m[1] as 'pin', match: m[2] });
+  // Tab-level only when the user says "tab": "unmute it" means the video's button, not the tab.
+  if ((m = l.match(/^(pin|unpin|mute|unmute) (?:this |the )?tab$/))) return one({ action: m[1] as 'pin' });
+  if ((m = l.match(/^(pin|unpin|mute|unmute) (?:all )?(?:the )?(.+?) tabs?$/))) return one({ action: m[1] as 'pin', match: m[2] });
   if ((m = l.match(/^group (?:all )?(?:the )?(.+?)(?: tabs?)?(?: as (.+))?$/))) return one({ action: 'group', match: m[1], title: m[2] });
 
   if (/^(?:hints?|show hints|f|links)$/.test(l)) return one({ action: 'hints' });
   if ((m = l.match(/^(?:click|press|tap) (?:on )?(?:#|number )?(\d+|one|two|three|four|five|six|seven|eight|nine|ten)$/)))
     return one({ action: 'click', target: Number(m[1]) || NUM[m[1]] });
+  // "click X" by visible text is tried instantly; if nothing matches, the agent takes over (see background).
   if ((m = c.match(/^(?:click|press|tap) (?:on )?(?:the )?["']?(.+?)["']?(?: button| link)?$/i)))
-    return one({ action: 'click', target: m[1] });
+    return { nodes: [{ id: id(), action: 'click', target: m[1] } as DagNode], fallback: true } as Dag;
 
   // Bare site name / url: "youtube" -> switch-or-open
   const u = toUrl(c);

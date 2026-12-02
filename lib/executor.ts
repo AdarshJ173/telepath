@@ -20,8 +20,8 @@ export interface NodeOut { tabId?: number; text?: string; answer?: string; look?
 export function hostOf(u?: string) { try { return new URL(u!).hostname.replace(/^www\./, ''); } catch { return ''; } }
 
 export function scoreTab(t: Tab, q: string): number {
-  const query = q.toLowerCase().replace(/\b(tab|tabs|the|my|all|window)\b/g, '').trim();
-  if (!query) return 0;
+  const query = q.toLowerCase().replace(/\b(tab|tabs|the|my|all|window|it|this|that|them|these|those)\b/g, '').trim();
+  if (query.length < 2) return 0;
   const title = (t.title ?? '').toLowerCase();
   const url = (t.url ?? '').toLowerCase();
   const host = hostOf(t.url);

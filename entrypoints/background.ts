@@ -91,6 +91,7 @@ export default defineBackground({ persistent: true, main() {
   // no prompts, no tab switching and no reloads on later hotkey presses. (Gecko can't capture from the
   // background page itself, and can only show a permission prompt in a visible tab.)
   let micTabId: number | undefined;
+  let hostIsNew = false;
   let micReady: Promise<void> | undefined;
   const MIC_URL = browser.runtime.getURL('/mic.html');
 
@@ -108,6 +109,7 @@ export default defineBackground({ persistent: true, main() {
     else if (stage === 'hearing') setStage('transcribing');
   }
 
+  browser.tabs.onRemoved.addListener((id) => { if (id === micTabId) { log('mic', 'host tab was closed; the next start needs one quick visible moment'); micTabId = undefined; } });
   async function findMicTab(): Promise<number | undefined> {
     if (micTabId !== undefined) { try { await browser.tabs.get(micTabId); return micTabId; } catch { micTabId = undefined; } }
     const t = (await browser.tabs.query({})).find((x) => x.url?.startsWith(MIC_URL));
@@ -126,6 +128,7 @@ export default defineBackground({ persistent: true, main() {
       return;
     }
     if (await findMicTab() !== undefined) return;
+    hostIsNew = true;
     const ready = waitMsg('mic-ready', 5000).catch(() => null);
     const t = await browser.tabs.create({ url: MIC_URL, active: false, index: 0 });
     micTabId = t.id;
@@ -151,7 +154,8 @@ export default defineBackground({ persistent: true, main() {
         try { await (browser.tabs as any).show?.(micTabId); } catch {}
         await browser.tabs.update(micTabId, { active: true }).catch(() => {});
       }
-    }, 1200);
+    }, hostIsNew ? 0 : 1200);
+    hostIsNew = false;
     const r = await state.catch(() => ({ state: 'timeout' }));
     clearTimeout(reveal);
     if (revealed !== undefined) {
@@ -181,6 +185,7 @@ export default defineBackground({ persistent: true, main() {
   async function setListening(on: boolean) {
     if (on === listening) return;
     log('listen', on ? 'ON' : 'OFF');
+    if (on) { liveDirty = true; setTimeout(() => warm('listen'), 0); }
     listening = on; lastAnswer = ''; lastText = on ? 'Listening…' : '';
     pushUi();
     if (on) { if (!(await micOn())) { listening = false; pushUi(); } }
@@ -204,9 +209,6 @@ export default defineBackground({ persistent: true, main() {
     prewarm();
     listeningToggledByHotkey = !listening;
     const t = await focusedTab();
-    if (t?.id !== undefined && t.url && !RESTRICTED.test(t.url)) {
-      browser.tabs.sendMessage(t.id, { type: 'hotkey' }, { frameId: 0 }).catch(() => {});
-    }
     await setListening(!listening);
   }
   function onTextHotkey(source: string) {
@@ -244,15 +246,11 @@ export default defineBackground({ persistent: true, main() {
       case 'log': pushLine(msg.line); return;
       case 'get-log': return Promise.resolve({ log: getLog() });
       case 'clear-log': clearLog(); return Promise.resolve({ ok: true });
+      case 'dom-dirty':
+        invalidate('dom');
+        return;
       case 'page-hotkey':
         if (msg.kind === 'listen') onListenHotkey('page'); else onTextHotkey('page');
-        return;
-      case 'text-chord':
-        prewarm();
-        lastTrigger.text = Date.now();
-        // Ctrl+Shift+Space then T: that hotkey press meant "type", so undo the listening toggle it caused.
-        if (Date.now() - hotkeyAt < 1500 && listeningToggledByHotkey) setListening(false);
-        openText();
         return;
       case 'text':
         if (sender.tab?.windowId === textWindowId || sender.url?.includes('/text.html')) { /* popup capsule */ }
@@ -371,14 +369,51 @@ export default defineBackground({ persistent: true, main() {
     try { return await browser.tabs.captureVisibleTab(windowId, { format: 'jpeg', quality: 60 }); } catch { return undefined; }
   }
 
+  // ================= live browser state =================
+  // Telepath keeps an up-to-date picture of what you are looking at (focused tab, split panes, their
+  // snapshots) while it is active. Tab/window events and page DOM changes mark it dirty and it is rebuilt
+  // in the background, so a command normally starts with perception already done (0 ms).
+  let live: { tabId?: number; at: number; p: Promise<{ ctx: string; panes: any[] }> } | undefined;
+  let liveDirty = true;
+  let warmTimer: ReturnType<typeof setTimeout> | undefined;
+  const active = () => listening || busy;
+  function invalidate(why: string) {
+    liveDirty = true;
+    if (!active()) return;
+    clearTimeout(warmTimer);
+    warmTimer = setTimeout(() => warm(why), 120);
+  }
+  async function warm(_why = '') {
+    const t = await focusedTab();
+    liveDirty = false;
+    live = { tabId: t?.id, at: Date.now(), p: buildContext(t) };
+    live.p.catch(() => { live = undefined; liveDirty = true; });
+  }
+  async function liveContext(t?: Browser.tabs.Tab) {
+    if (live && !liveDirty && live.tabId === t?.id && Date.now() - live.at < 30000) {
+      const c = await live.p.catch(() => undefined);
+      // Only the focused pane streams change notifications; with a split view, trust the cache briefly.
+      if (c && (c.panes.length <= 1 || Date.now() - live.at < 1500)) {
+        log('ctx', `cached (${Date.now() - live.at}ms old, ${c.panes.length} pane${c.panes.length > 1 ? 's' : ''})`);
+        return c;
+      }
+    }
+    const t0 = performance.now();
+    const r = await buildContext(t);
+    log('ctx', `built in ${Math.round(performance.now() - t0)}ms`);
+    return r;
+  }
+  for (const ev of [browser.tabs.onActivated, browser.tabs.onCreated, browser.tabs.onRemoved, browser.tabs.onMoved, browser.tabs.onAttached, browser.tabs.onDetached] as any[])
+    ev.addListener(() => invalidate('tabs'));
+  browser.tabs.onUpdated.addListener((_id, info) => { if (info.status || info.url || info.title) invalidate('tab update'); });
+  browser.windows.onFocusChanged.addListener(() => invalidate('window'));
+
   // ================= speculation =================
   // While the user is still speaking, read the visible panes so planning can start the instant the transcript lands.
   let specCtx: { tabId?: number; at: number; p: Promise<{ ctx: string; panes: any[] }> } | undefined;
   async function speculate() {
     prewarm();
-    const t = await focusedTab();
-    specCtx = { tabId: t?.id, at: Date.now(), p: buildContext(t) };
-    specCtx.p.catch(() => { specCtx = undefined; });
+    if (liveDirty || !live) warm('speech');
   }
   function takeSpeculative(tabId?: number) {
     const s = specCtx; specCtx = undefined;
@@ -393,22 +428,24 @@ export default defineBackground({ persistent: true, main() {
     // Layer 0: deterministic router (<1 ms, no network)
     const routed = route(text);
     if (routed) {
+      // (fallback plans fall through to the agent below when nothing matched)
       log('router', JSON.stringify(routed.nodes));
       const out = await runDag(routed, { activeTabId: tab?.id ?? -1, windowId, signal });
       const failed = routed.nodes.filter((n) => !out.has(n.id));
-      if (failed.length === routed.nodes.length) throw new Error('could not do that');
-      return undefined;
+      if (!failed.length) return undefined;
+      if (!routed.fallback) throw new Error('could not do that');
+      log('router', 'no instant match, handing to the agent');
     }
 
     // Layer 1: observe → plan → act → re-observe until done.
     let history = '';
     let wantLook = false;
+    let retriedEmpty = false;
     let answer: string | undefined;
     for (let turn = 1; turn <= MAX_TURNS; turn++) {
       if (signal.aborted) throw new Error('aborted');
       const cur = (await focusedTab()) ?? tab;
-      const spec = turn === 1 ? takeSpeculative(cur?.id) : undefined;
-      const { ctx, panes } = spec ? await spec : await buildContext(cur);
+      const { ctx, panes } = turn === 1 ? await liveContext(cur) : await buildContext(cur);
       const sparse = panes.length === 0 || /\(canvas:/.test(ctx) && ctx.length < 1500;
       const shot = wantLook || sparse ? await screenshot(cur?.windowId ?? windowId) : undefined;
       const results: string[] = [];
@@ -422,11 +459,18 @@ export default defineBackground({ persistent: true, main() {
       for (const n of dag.nodes) runner.add(n); // anything the stream parser missed
       const out = await runner.finish();
       log('plan', `turn ${turn}`, JSON.stringify({ nodes: dag.nodes, done: dag.done }).slice(0, 600), '→', results.join('; '));
-      if (!dag.nodes.length) return dag.say ?? answer;
+      if (!dag.nodes.length) {
+        if (dag.done === true || retriedEmpty) return dag.say ?? answer;
+        // The model found nothing to do in the text snapshot: retry once with eyes (screenshot).
+        retriedEmpty = true; wantLook = true;
+        history += `turn ${turn}: you returned no actions. Use the screenshot to find the target, or scroll.\n`;
+        continue;
+      }
       wantLook = [...out.values()].some((o: NodeOut) => o.look);
       const answers = [...out.values()].map((o) => o.answer).filter(Boolean);
       if (answers.length) answer = answers.join('\n');
       const anyFailed = results.some((r) => r.includes('FAILED'));
+      if (anyFailed) wantLook = true; // after a failure the next turn also gets a screenshot (tier-4 fallback)
 
       // Stop only on an explicit done:true. If the model didn't say, take one more (cheap) look to verify.
       if (dag.done === true && !anyFailed && !wantLook) return answer;

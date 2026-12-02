@@ -17,16 +17,9 @@ export default defineContentScript({
     let ui: Ui | undefined;
     const getUi = () => (ui ??= new Ui());
 
-    const act = makeActions((el) => (isTop ? getUi().flash(el) : flashInFrame(el)));
+    const act = makeActions();
     const { click, type, key, clickText, settle, get, reveal } = act;
     const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r(null)));
-    function flashInFrame(el: Element) {
-      const r = el.getBoundingClientRect();
-      const f = document.createElement('div');
-      Object.assign(f.style, { position: 'fixed', zIndex: '2147483647', pointerEvents: 'none', border: '2px solid #facc15', borderRadius: '6px',
-        left: `${r.left - 3}px`, top: `${r.top - 3}px`, width: `${r.width + 6}px`, height: `${r.height + 6}px` });
-      document.documentElement.appendChild(f); setTimeout(() => f.remove(), 700);
-    }
 
     // ---------- Vimium-style hints ----------
     let hintHost: HTMLElement | undefined;
@@ -60,27 +53,22 @@ export default defineContentScript({
     }
 
     // ---------- shortcuts: Telepath wins over the page ----------
-    // Ctrl+Shift+Space        toggle listening
-    // Ctrl+Shift+Space then T  (T within 1.6 s, with or without Ctrl+Shift still held) → text capsule
-    // Alt+Shift+T             text capsule
-    // We stop the page from ever seeing these keys. We do NOT preventDefault the Space press, so the
-    // browser's own extension command still fires; the background de-duplicates the two signals.
-    let chordUntil = 0;
+    // Ctrl+Shift+Space  toggle continuous listening
+    // Ctrl+Shift+/      one-shot text capsule (the "/" key by Right Shift; numpad "/" works too)
+    // Alt+Shift+T       text capsule (also a browser command, so it works on pages we can't script)
+    // The page never sees these keys. The Space press is not preventDefault'ed so the browser's own
+    // command still fires; the background de-duplicates the two signals.
     const isSpaceCombo = (e: KeyboardEvent) => e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.code === 'Space' || e.key === ' ');
+    const isSlashCombo = (e: KeyboardEvent) => e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey
+      && (e.code === 'Slash' || e.code === 'NumpadDivide' || e.key === '/' || e.key === '?');
     const isT = (e: KeyboardEvent) => e.code === 'KeyT' || e.key.toLowerCase() === 't';
     const onKey = (e: KeyboardEvent) => {
-      if (!isTop && e.type === 'keydown' && isSpaceCombo(e)) { e.stopImmediatePropagation(); browser.runtime.sendMessage({ type: 'page-hotkey', kind: 'listen' }); return; }
       if (isSpaceCombo(e)) {
         e.stopImmediatePropagation();
-        if (e.type === 'keydown' && !e.repeat) { chordUntil = Date.now() + 1600; browser.runtime.sendMessage({ type: 'page-hotkey', kind: 'listen' }); }
+        if (e.type === 'keydown' && !e.repeat) browser.runtime.sendMessage({ type: 'page-hotkey', kind: 'listen' });
         return;
       }
-      if (Date.now() < chordUntil && isT(e)) {
-        e.preventDefault(); e.stopImmediatePropagation();
-        if (e.type === 'keydown') { chordUntil = 0; browser.runtime.sendMessage({ type: 'text-chord' }); }
-        return;
-      }
-      if (e.altKey && e.shiftKey && !e.ctrlKey && isT(e)) {
+      if (isSlashCombo(e) || (e.altKey && e.shiftKey && !e.ctrlKey && isT(e))) {
         e.preventDefault(); e.stopImmediatePropagation();
         if (e.type === 'keydown' && !e.repeat) browser.runtime.sendMessage({ type: 'page-hotkey', kind: 'text' });
       }
@@ -90,6 +78,17 @@ export default defineContentScript({
     function openText() {
       getUi().openText((text) => browser.runtime.sendMessage({ type: 'text', text }));
     }
+
+    // ---------- live perception: tell the background when the visible page changed ----------
+    let telepathActive = false;
+    let dirtyTimer: ReturnType<typeof setTimeout> | undefined;
+    const markDirty = () => {
+      if (!telepathActive || document.visibilityState !== 'visible' || dirtyTimer) return;
+      dirtyTimer = setTimeout(() => { dirtyTimer = undefined; browser.runtime.sendMessage({ type: 'dom-dirty' }).catch(() => {}); }, 350);
+    };
+    new MutationObserver(markDirty).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-checked', 'aria-selected', 'aria-expanded', 'aria-label', 'value', 'checked', 'disabled', 'hidden'] });
+    addEventListener('scroll', markDirty, { passive: true, capture: true });
+    document.addEventListener('visibilitychange', markDirty);
 
     // ---------- message bus ----------
     browser.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
@@ -141,8 +140,10 @@ export default defineContentScript({
         });
         case 'hints': return reply(() => hints());
         // ---- UI (top frame only) ----
-        case 'ui': if (isTop) getUi().render(msg.state as UiState); sendResponse({ ok: true }); return;
-        case 'hotkey': if (isTop) chordUntil = Math.max(chordUntil, Date.now() + 1600); sendResponse({ ok: true }); return;
+        case 'ui':
+          telepathActive = (msg.state as UiState).phase !== 'off';
+          if (isTop) getUi().render(msg.state as UiState);
+          sendResponse({ ok: true }); return;
         case 'open-text': if (isTop) openText(); sendResponse({ ok: true }); return;
       }
     });

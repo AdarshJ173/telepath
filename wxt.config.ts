@@ -21,8 +21,8 @@ export default defineConfig({
     ],
     host_permissions: ['<all_urls>'],
     commands: {
-      'toggle-listening': { suggested_key: { default: 'Ctrl+Shift+Space' }, description: 'Start / stop continuous listening (then T to type)' },
-      'text-input': { suggested_key: { default: 'Alt+Shift+T' }, description: 'Type a one-shot command' },
+      'toggle-listening': { suggested_key: { default: 'Ctrl+Shift+Space' }, description: 'Start / stop continuous listening' },
+      'text-input': { suggested_key: { default: 'Alt+Shift+T' }, description: 'Type a one-shot command (Ctrl+Shift+/ also works on every page)' },
     },
     web_accessible_resources: manifestVersion === 3
       ? [{ resources: ['icon/*'], matches: ['<all_urls>'] }]

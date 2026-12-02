@@ -45,8 +45,6 @@ const CSS = `
 /* While typing, the capsule replaces the minimal orb. */
 .layer.typing .orb { display: none; }
 
-.flash { position: fixed; border: 2px solid #facc15; border-radius: 6px; background: rgba(250,204,21,.12);
-  box-shadow: 0 0 0 4px rgba(250,204,21,.18); transition: opacity .35s; }
 `;
 
 export class Ui {
@@ -151,17 +149,5 @@ export class Ui {
     // Grab focus now and again after the browser finishes handling the shortcut (it can steal focus back).
     const focus = () => { if (this.textBox === box && this.root.activeElement !== ta) ta.focus({ preventScroll: true }); };
     focus(); requestAnimationFrame(focus); setTimeout(focus, 60); setTimeout(focus, 250);
-  }
-
-  /** Briefly outline the element the agent is acting on, so the user can follow along. */
-  flash(el: Element) {
-    this.mount();
-    const r = el.getBoundingClientRect();
-    const f = document.createElement('div');
-    f.className = 'flash';
-    Object.assign(f.style, { left: `${r.left - 3}px`, top: `${r.top - 3}px`, width: `${r.width + 6}px`, height: `${r.height + 6}px` });
-    this.layer.appendChild(f);
-    setTimeout(() => { f.style.opacity = '0'; }, 450);
-    setTimeout(() => { f.remove(); this.cleanup(); }, 850);
   }
 }

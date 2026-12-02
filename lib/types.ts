@@ -27,7 +27,7 @@ export type Action =
   | { action: 'wait_load'; tab?: TabRef };
 
 export type DagNode = Action & { id: string; depends_on?: string[] };
-export interface Dag { nodes: DagNode[]; say?: string; done?: boolean }
+export interface Dag { nodes: DagNode[]; say?: string; done?: boolean; /** router plan: on failure hand the command to the agent */ fallback?: boolean }
 
 export type UiLevel = 'full' | 'minimal' | 'dot';
 

@@ -16,6 +16,14 @@ export function elById(id: number): Element | undefined {
   return el && el.isConnected ? el : undefined;
 }
 
+/** Open shadow roots directly; closed ones through the extension-only DOM API (Firefox and Chromium). */
+function shadowOf(el: Element): ShadowRoot | null {
+  if ((el as HTMLElement).shadowRoot) return (el as HTMLElement).shadowRoot;
+  if (!el.tagName.includes('-')) return null; // only custom elements can host closed roots
+  const g = globalThis as any;
+  try { return g.browser?.dom?.openOrClosedShadowRoot?.(el) ?? g.chrome?.dom?.openOrClosedShadowRoot?.(el) ?? null; } catch { return null; }
+}
+
 const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'PATH', 'DEFS', 'TENFINGERS-UI']);
 const ROLES = new Set(['button', 'link', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'checkbox', 'radio', 'option',
   'switch', 'combobox', 'textbox', 'searchbox', 'slider', 'spinbutton', 'treeitem', 'row', 'gridcell', 'listitem']);
@@ -56,6 +64,12 @@ function labelOf(el: Element): string {
   if ((h.labels?.length ?? 0) > 0) return clean([...h.labels!].map((l) => l.innerText).join(' '));
   const inner = clean(textOf(el), 160);
   if (inner) return inner;
+  // Icon-only controls: the meaning lives on a descendant (svg aria-label, <title>, img alt) or a tooltip attr.
+  const d = el.querySelector('[aria-label]')?.getAttribute('aria-label')
+    || el.querySelector('svg title, title')?.textContent
+    || el.getAttribute('data-tooltip') || el.getAttribute('data-tooltip-content') || el.getAttribute('data-tip')
+    || el.getAttribute('aria-description') || el.querySelector('[title]')?.getAttribute('title');
+  if (d && d.trim()) return clean(d);
   return clean(h.placeholder || el.getAttribute('title') || el.querySelector('img[alt]')?.getAttribute('alt')
     || (h.type === 'submit' || h.type === 'button' ? h.value : '') || el.getAttribute('data-icon') || h.name || '');
 }
@@ -140,7 +154,14 @@ export function snapshot(opts: SnapOpts): string {
     if (node.nodeType === Node.ELEMENT_NODE) {
       if (SKIP.has(el.tagName)) return;
       if (el.tagName === 'SVG' || el.tagName === 'svg') {
-        // icons inside buttons are handled by labels
+        // Icons inside buttons are named via the button's label. A bare <svg> can itself be the control.
+        const st = getComputedStyle(el);
+        const ownClick = el.hasAttribute('onclick') || el.getAttribute('role') === 'button' || (st.cursor === 'pointer' && !parentPointer);
+        if (ownClick && st.display !== 'none' && st.visibility !== 'hidden') {
+          flush();
+          const lbl = clean(el.getAttribute('aria-label') || el.querySelector('title')?.textContent || el.getAttribute('data-testid') || 'icon');
+          push(`[${opts.prefix}${opts.base + idOf(el)}] clickable "${lbl.replace(/"/g, "'")}" (icon)`);
+        }
         return;
       }
       if (el.getAttribute('aria-hidden') === 'true' && !el.querySelector('input,button,a,[role]')) return;
@@ -173,7 +194,7 @@ export function snapshot(opts: SnapOpts): string {
       if (el.tagName === 'IMG' && !childSuppress) { const alt = clean(el.getAttribute('alt'), 80); if (alt) buf += ` [img: ${alt}]`; }
       if (el.tagName === 'CANVAS') { flush(); push('(canvas: visual content, use look to see it)'); }
       if (el.tagName === 'SLOT') { for (const c of (el as HTMLSlotElement).assignedNodes({ flatten: true })) walk(c, pointer, childSuppress); }
-      const root = (el as HTMLElement).shadowRoot;
+      const root = shadowOf(el);
       if (root) { for (const c of root.childNodes) walk(c, pointer, childSuppress); }
       else for (const c of el.childNodes) walk(c, pointer, childSuppress);
       if (block) flush();

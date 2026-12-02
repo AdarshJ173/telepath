@@ -28,7 +28,11 @@ RULES
 - If you look at the page and the command is already complete, return {"nodes":[],"done":true}.
 - Messaging (WhatsApp, Slack, Gmail...): open the right chat/compose first (done:false); next turn type the message with submit:true.
   To find a chat not visible, type the name into the app's search box (done:false).
-- If a previous action failed, try another way (different id, search, key press, look).
+- A single click on a clearly visible target (a button, link, tab, toggle) is done:true. Never click a toggle
+  (mute/unmute, like, play/pause, follow, checkbox) twice: check its label/state in the snapshot first.
+- Icon-only buttons are listed with their aria-label/title (e.g. "Audio is muted"). Pick by meaning.
+- If a previous action failed, try another way (different id, a parent/child element, search, key press, look).
+- If you cannot find what is needed in the snapshot, scroll or use look (screenshot) instead of returning no nodes.
 - Never claim something happened that you did not see. Never invent ids.
 - Chit-chat or a question -> one answer node, done:true.`;
 

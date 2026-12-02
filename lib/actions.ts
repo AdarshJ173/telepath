@@ -1,40 +1,47 @@
 // In-page actuation: framework-safe clicks, typing, keys, verification. Shared by the content script and tests.
 import { elById } from './snapshot';
 
-export function makeActions(flash: (el: Element) => void) {
+export function makeActions() {
   function reveal(el: Element) {
     const r = el.getBoundingClientRect();
-    // Scroll the target into the user's view (smooth), so they can follow what the agent does.
+    // Scroll the target into the user's view, so they see where the agent works. No highlight.
     if (r.top < 60 || r.bottom > innerHeight - 60 || r.left < 0 || r.right > innerWidth)
-      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
-    flash(el);
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
   }
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r(null)));
 
   function get(id: number): HTMLElement {
+    // (may actually be an SVGElement; every caller handles both)
     const el = elById(id);
     if (!el) throw new Error(`element [${id}] is gone (page changed)`);
     return el as HTMLElement;
   }
 
-  function pointerSeq(el: HTMLElement) {
+  function pointerSeq(el: Element) {
     const r = el.getBoundingClientRect();
     const o = { bubbles: true, cancelable: true, composed: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, view: window, button: 0, buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true };
     el.dispatchEvent(new PointerEvent('pointerover', o)); el.dispatchEvent(new MouseEvent('mouseover', o));
     el.dispatchEvent(new PointerEvent('pointerdown', o)); el.dispatchEvent(new MouseEvent('mousedown', o));
-    el.focus?.({ preventScroll: true });
+    (el as HTMLElement).focus?.({ preventScroll: true });
     el.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0 })); el.dispatchEvent(new MouseEvent('mouseup', { ...o, buttons: 0 }));
   }
 
-  async function click(el: HTMLElement) {
+  /** Works for HTML and SVG elements (SVG has no .click()), overlays, and pointer-driven frameworks. */
+  async function click(el: Element) {
     reveal(el);
-    // Click the most specific visible target at the element's centre when it belongs to it (handles overlays/labels).
     const r = el.getBoundingClientRect();
-    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) as HTMLElement | null;
-    const target = hit && (el.contains(hit) || hit.contains(el)) && !(el instanceof HTMLInputElement) ? hit : el;
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    // Prefer what is actually on top at the centre when it belongs to the target (icon inside a button, label, etc.).
+    let hit = document.elementFromPoint(cx, cy);
+    if (!(hit && (el.contains(hit) || hit.contains(el))) || el instanceof HTMLInputElement) hit = el;
+    // Climb out of SVG internals (<path>, <use>) to the nearest HTML element that still belongs to the target.
+    let target: Element = hit;
+    while (!(target instanceof HTMLElement) && target.parentElement && target !== el) target = target.parentElement;
+    if (!(target instanceof HTMLElement)) target = (el.closest('a,button,[role],[tabindex],[onclick]') ?? el);
     pointerSeq(target);
-    target.click();
+    if (typeof (target as HTMLElement).click === 'function') (target as HTMLElement).click();
+    else target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, view: window }));
   }
 
   function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, text: string) {
