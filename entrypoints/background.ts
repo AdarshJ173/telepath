@@ -3,18 +3,21 @@ import { planStep, transcribe, prewarm } from '../lib/llm';
 import { runDag, DagRunner, ensureContent, toFrame, frameIds, waitLoad, FRAME_STRIDE, type NodeOut } from '../lib/executor';
 import { getSettings } from '../lib/settings';
 import type { Dag, UiState } from '../lib/types';
+import { Vad } from '../lib/vad';
 
 const RESTRICTED = /^(about:|chrome:|edge:|brave:|opera:|vivaldi:|moz-extension:|chrome-extension:|view-source:|file:|data:|https:\/\/(chrome\.google\.com\/webstore|chromewebstore\.google\.com|addons\.mozilla\.org|microsoftedge\.microsoft\.com))/;
 const isFirefox = import.meta.env.BROWSER === 'firefox';
 const MAX_TURNS = 8;
 
-export default defineBackground(() => {
+export default defineBackground({ persistent: true, main() {
   // ================= state =================
   let listening = false;
   let busy = false;
   let errorUntil = 0;
   let lastText = '';           // transcript / status for the full UI
   let lastAnswer = '';
+  let stage: 'idle' | 'hearing' | 'transcribing' | 'planning' | 'acting' = 'idle';
+  const setStage = (st: typeof stage) => { if (stage !== st) { stage = st; pushUi(); } };
   let lastNormalWindow: number | undefined;
   let textWindowId: number | undefined;
   let hotkeyAt = 0;
@@ -40,7 +43,13 @@ export default defineBackground(() => {
   async function uiState(): Promise<UiState> {
     const { uiLevel } = await getSettings();
     const phase: UiState['phase'] = Date.now() < errorUntil ? 'error' : busy ? 'busy' : listening ? 'listening' : 'off';
-    return { level: uiLevel, phase, text: lastText || undefined, answer: lastAnswer || undefined };
+    const orb: UiState['orb'] = phase === 'error' ? 'working'
+      : stage === 'hearing' ? 'listening'
+      : stage === 'transcribing' ? 'connecting'
+      : stage === 'planning' ? 'solving'
+      : stage === 'acting' ? 'working'
+      : busy ? 'searching' : 'breathing';
+    return { level: uiLevel, phase, orb, text: lastText || undefined, answer: lastAnswer || undefined };
   }
   async function pushUi() {
     const s = await uiState();
@@ -67,9 +76,14 @@ export default defineBackground(() => {
   }
 
   // ================= microphone host =================
-  // Chrome: offscreen document. Firefox/Zen: a hidden extension tab. One permission grant covers every site.
+  // Zen/Firefox: the mic runs inside this (persistent) background page, so no tab is ever involved after a
+  //   one-time grant. If Gecko refuses background capture, a single hidden extension tab is used instead
+  //   (found again on later toggles, never duplicated).
+  // Chromium: an offscreen document (a visible page is needed once to grant permission).
   let micTabId: number | undefined;
   let micReady: Promise<void> | undefined;
+  let bgVad: Vad | undefined;
+  let bgMicBroken = false;
   const MIC_URL = browser.runtime.getURL('/mic.html');
 
   function waitMsg(type: string, ms: number): Promise<any> {
@@ -78,6 +92,45 @@ export default defineBackground(() => {
       const t = setTimeout(() => { browser.runtime.onMessage.removeListener(l); reject(new Error('timeout ' + type)); }, ms);
       browser.runtime.onMessage.addListener(l);
     });
+  }
+
+  const vadCallbacks = {
+    onUtterance: (audio: string) => { if (listening) handleUtterance(audio); },
+    onSpeech: (speaking: boolean) => onSpeech(speaking),
+  };
+  function onSpeech(speaking: boolean) {
+    if (!listening) return;
+    if (speaking) { if (!busy) speculate(); setStage('hearing'); }
+    else if (stage === 'hearing') setStage('transcribing');
+  }
+
+  /** Try to capture in the background page; resolves false quickly if Gecko won't allow it here. */
+  async function bgMicStart(): Promise<boolean> {
+    if (bgVad) { bgVad.resume(); return true; }
+    if (bgMicBroken) return false;
+    let late = false;
+    const attempt = Vad.start(vadCallbacks).then((v) => { if (late) { v.stop(); throw new Error('late'); } return v; });
+    const timeout = new Promise<never>((_, rej) => setTimeout(() => { late = true; rej(new Error('timeout')); }, 2500));
+    try { bgVad = await Promise.race([attempt, timeout]); return true; }
+    catch { return false; }
+  }
+
+  /** One-time visible grant page. It closes itself; we return the user to their tab. */
+  async function grantOnce(): Promise<boolean> {
+    const { micGranted } = await browser.storage.local.get('micGranted');
+    const prev = await focusedTab();
+    const granted = waitMsg('mic-granted', 60000).then(() => true, () => false);
+    await browser.tabs.create({ url: MIC_URL + '?grant=1', active: true });
+    const ok = await granted;
+    if (prev?.id !== undefined) browser.tabs.update(prev.id, { active: true }).catch(() => {});
+    if (ok && !micGranted) await browser.storage.local.set({ micGranted: true });
+    return ok;
+  }
+
+  async function findMicTab(): Promise<number | undefined> {
+    if (micTabId !== undefined) { try { await browser.tabs.get(micTabId); return micTabId; } catch { micTabId = undefined; } }
+    const t = (await browser.tabs.query({})).find((x) => x.url?.startsWith(MIC_URL) && !x.url.includes('grant'));
+    return (micTabId = t?.id);
   }
 
   async function ensureMicHost() {
@@ -90,49 +143,40 @@ export default defineBackground(() => {
       }
       return;
     }
-    if (micTabId !== undefined) { try { await browser.tabs.get(micTabId); return; } catch { micTabId = undefined; } }
-    const existing = (await browser.tabs.query({ url: MIC_URL })).find((t) => !t.url?.includes('grant'));
-    if (existing?.id) { micTabId = existing.id; return; }
+    if (await findMicTab()) return;
     const ready = waitMsg('mic-ready', 5000);
-    const t = await browser.tabs.create({ url: MIC_URL, active: false, index: 0 });
+    const t = await browser.tabs.create({ url: MIC_URL, active: false });
     micTabId = t.id;
     try { await (browser.tabs as any).hide?.(t.id); } catch {}
-    await ready;
+    await ready.catch(() => {});
   }
 
-  let chromeGrantTried = false;
-  async function micOn(): Promise<boolean> {
+  async function hostMicStart(): Promise<boolean> {
     micReady ??= ensureMicHost().finally(() => { micReady = undefined; });
     await micReady;
-    const ask = (ms: number) => {
-      const st = waitMsg('mic-state', ms).catch(() => ({ state: 'timeout' }));
-      browser.runtime.sendMessage({ type: 'mic-start', target: 'mic' }).catch(() => {});
-      return st;
-    };
-    let r: any = await ask(4000);
-    if (r.state === 'on') return true;
+    const st = waitMsg('mic-state', 4000).catch(() => ({ state: 'timeout' }));
+    browser.runtime.sendMessage({ type: 'mic-start', target: 'mic' }).catch(() => {});
+    return (await st as any).state === 'on';
+  }
 
-    if (isFirefox && micTabId !== undefined) {
-      // Gecko only shows a permission prompt in a visible tab: show the host tab once, let the user allow,
-      // then hide it again and return to where they were. Never loops: one attempt per toggle.
-      const prev = await focusedTab();
-      try { await (browser.tabs as any).show?.(micTabId); } catch {}
-      await browser.tabs.update(micTabId, { active: true });
-      r = await waitMsg('mic-state', 60000).then((m) => m, () => ({ state: 'timeout' }));
-      if (prev?.id !== undefined && prev.id !== micTabId) await browser.tabs.update(prev.id, { active: true }).catch(() => {});
-      try { await (browser.tabs as any).hide?.(micTabId); } catch {}
-      if (r.state === 'on') return true;
-    } else if (!isFirefox && !chromeGrantTried) {
-      // Chromium offscreen documents can't prompt: grant once in a visible extension page, then retry.
-      chromeGrantTried = true;
-      const granted = waitMsg('mic-granted', 60000).then(() => true, () => false);
-      await browser.tabs.create({ url: MIC_URL + '?grant=1', active: true });
-      if (await granted) { r = await ask(4000); if (r.state === 'on') return true; }
+  async function micOn(): Promise<boolean> {
+    if (isFirefox) {
+      if (await bgMicStart()) return true;
+      if (await grantOnce() && await bgMicStart()) return true;
+      bgMicBroken = true;                 // Gecko refused background capture: use the hidden host tab
+      if (await hostMicStart()) return true;
+    } else {
+      if (await hostMicStart()) return true;
+      if (await grantOnce() && await hostMicStart()) return true;
     }
-    flashError(r.state === 'denied' ? 'Microphone blocked: allow it for Telepath' : 'Microphone did not start');
+    flashError('Microphone blocked: allow it for Telepath');
     return false;
   }
-  function micOff() { browser.runtime.sendMessage({ type: 'mic-stop', target: 'mic' }).catch(() => {}); }
+  function micOff() {
+    bgVad?.pause();
+    browser.runtime.sendMessage({ type: 'mic-stop', target: 'mic' }).catch(() => {});
+    stage = 'idle';
+  }
 
   async function setListening(on: boolean) {
     if (on === listening) return;
@@ -194,7 +238,7 @@ export default defineBackground(() => {
         if (listening) handleUtterance(msg.audio);
         return;
       case 'mic-speech':
-        if (msg.speaking && listening && !busy) speculate();
+        onSpeech(!!msg.speaking);
         return;
       case 'set-listening':
         setListening(!!msg.on);
@@ -211,7 +255,9 @@ export default defineBackground(() => {
   const JUNK = /^(you|uh+|um+|hmm+|mm+|ah+|oh+|okay|ok|bye|thank you\.?|thanks( for watching)?\.?|so|yeah|the|a|i|\W*)$/i;
   async function handleUtterance(audio: string) {
     try {
+      if (!busy) setStage('transcribing');
       const text = (await transcribe(audio)).trim();
+      if (!busy && stage === 'transcribing') setStage('idle');
       const plain = text.replace(/[^\p{L}\p{N}\s']/gu, '').trim();
       if (plain.length < 2 || JUNK.test(plain)) return; // noise / hallucinated filler: ignore silently
       if (/^(stop|cancel|never ?mind|abort)$/i.test(plain)) { ctrl?.abort(); queue.length = 0; lastText = 'Cancelled'; pushUi(); return; }
@@ -229,16 +275,16 @@ export default defineBackground(() => {
   async function drain() {
     while (queue.length) {
       const text = queue.shift()!;
-      busy = true; lastText = text; lastAnswer = ''; pushUi();
+      busy = true; lastText = text; lastAnswer = ''; stage = 'planning'; pushUi();
       ctrl = new AbortController();
       try {
         const answer = await runCommand(text, ctrl.signal);
         lastAnswer = answer ?? '';
-        busy = false; lastText = listening ? 'Listening…' : '';
+        busy = false; stage = 'idle'; lastText = listening ? 'Listening…' : '';
         pushUi();
         if (!listening) setTimeout(() => { if (!busy && !listening) { lastAnswer = ''; pushUi(); } }, lastAnswer ? 12000 : 800);
       } catch (e) {
-        busy = false;
+        busy = false; stage = 'idle';
         if (!ctrl.signal.aborted) flashError((e as Error).message);
       }
     }
@@ -338,12 +384,13 @@ export default defineBackground(() => {
       const sparse = panes.length === 0 || /\(canvas:/.test(ctx) && ctx.length < 1500;
       const shot = wantLook || sparse ? await screenshot(cur?.windowId ?? windowId) : undefined;
       const results: string[] = [];
+      setStage('planning');
       const runner = new DagRunner({
         activeTabId: cur?.id ?? -1, windowId: cur?.windowId ?? windowId, signal,
         onNodeDone: (id, ok, info) => results.push(`${id}: ${ok ? 'ok' : 'FAILED - ' + info}`),
       });
       // Actions start executing while the model is still streaming the rest of the plan.
-      const dag: Dag = await planStep(text, ctx, history, shot, signal, (n) => runner.add(n));
+      const dag: Dag = await planStep(text, ctx, history, shot, signal, (n) => { setStage('acting'); runner.add(n); });
       for (const n of dag.nodes) runner.add(n); // anything the stream parser missed
       const out = await runner.finish();
       if (!dag.nodes.length) return dag.say ?? answer;
@@ -369,4 +416,4 @@ export default defineBackground(() => {
   }
 
   pushUi();
-});
+} });

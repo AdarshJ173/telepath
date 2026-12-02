@@ -122,7 +122,7 @@ export default defineContentScript({
         case 'hints': return reply(() => hints());
         // ---- UI (top frame only) ----
         case 'ui': if (isTop) getUi().render(msg.state as UiState); sendResponse({ ok: true }); return;
-        case 'hotkey': if (isTop) chordUntil = Date.now() + 900; sendResponse({ ok: true }); return;
+        case 'hotkey': if (isTop) chordUntil = Date.now() + 1600; sendResponse({ ok: true }); return;
         case 'open-text': if (isTop) openText(); sendResponse({ ok: true }); return;
       }
     });

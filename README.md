@@ -29,14 +29,14 @@ for 3 to 8 seconds per step. Telepath is built around three ideas instead:
 ## What it can do
 
 - **Continuous voice.** One hotkey starts a hands-free session. Adaptive voice detection ignores fans, traffic and music, and drops hallucinated filler ("thank you", "uh"). Say *"stop"* to cancel a command, *"stop listening"* to end the session.
-- **Type instead.** Press `Ctrl+Shift+Space` then `T` (or `Alt+Shift+T`) for a one-shot text box. `Enter` sends, `Shift+Enter` adds a new line.
+- **Type instead.** Press `Ctrl+Shift+Space`, release, then `T` (or `Alt+Shift+T`) for a one-shot text box. `Enter` sends, `Shift+Enter` adds a new line.
 - **Sees split view.** Zen split view, Chrome split view and side-by-side windows are detected automatically. The model is told what is LEFT and what is RIGHT, gets both pages, and can read from one pane and act in the other.
 - **Multi-step, verified.** Open a chat, wait for it to render, find the composer, type, send, and confirm the text left the box. If Enter doesn't send, Telepath finds the send button itself.
 - **Works with framework-heavy UIs.** React/Vue controlled inputs (native value setters), Lexical/Slate/ProseMirror/Quill editors (`beforeinput` path), custom dropdowns, `cursor:pointer` divs with no semantic role, open shadow DOM, and iframes (every frame is indexed).
 - **You can follow along.** It scrolls to whatever it works on and briefly outlines it, so you always see where it is acting.
 - **Three indicator levels**, chosen in the toolbar popup:
   - **Full**: transcript, status and answers in a capsule.
-  - **Minimal**: a live [Voice ring](https://libraries.dev/voice-ring.html) that reacts to your voice.
+  - **Minimal**: a bare [Thinking Orb](https://libraries.dev/orbs.html) whose animation follows the stage (waiting, hearing you, transcribing, planning, acting).
   - **Dot**: a single dot in the top-left corner.
   - Colors: green = listening, yellow = working, red = error.
 
@@ -122,7 +122,7 @@ Latency tricks used:
 | TLS pre-warm on hotkey and speech start | one handshake |
 | Parallel DAG: independent nodes run concurrently across tabs and frames | N−1 sequential waits |
 | Settle detection (DOM quiet for 220 ms) instead of fixed sleeps | dead time between steps |
-| Content script ~23 KB. Readability extractor and React ring load only on demand | page-load cost on every site |
+| Content script ~38 KB, no React. The Readability extractor is injected only on demand | page-load cost on every site |
 
 ## Install
 
@@ -159,8 +159,7 @@ Shortcuts can be changed at `about:addons` → ⚙ → *Manage Extension Shortcu
 entrypoints/
   background.ts   orchestrator: listening state, queue, agent loop, split-pane perception, UI broadcast
   content.ts      per-frame agent: snapshot, actions, indicator, text capsule, hotkey chord
-  mic/            mic host (Chrome offscreen document / Firefox hidden tab)
-  ring/           Voice ring indicator (React, loaded in an iframe only when shown)
+  mic/            mic host for Chrome (offscreen document) + one-time grant page; Zen/Firefox capture in the background page
   popup/          settings: indicator level, models, key, mic grant
   text/           text capsule for restricted pages
   extract.ts      Defuddle article extractor, injected on demand
@@ -195,4 +194,4 @@ PRs are welcome. Run `npm run check` (strict TypeScript) and test on both a Geck
 
 ## License
 
-[MIT](LICENSE). Uses [WXT](https://wxt.dev), [Defuddle](https://github.com/kepano/defuddle) and [voice-ring](https://libraries.dev/voice-ring.html).
+[MIT](LICENSE). Uses [WXT](https://wxt.dev), [Defuddle](https://github.com/kepano/defuddle) and [thinking-orbs](https://libraries.dev/orbs.html).

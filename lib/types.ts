@@ -36,6 +36,8 @@ export interface UiState {
   level: UiLevel;
   /** off = hidden; listening = green; busy = yellow; error = red */
   phase: 'off' | 'listening' | 'busy' | 'error';
+  /** Thinking-orb animation for the current stage. */
+  orb?: 'working' | 'searching' | 'solving' | 'listening' | 'connecting' | 'weaving' | 'composing' | 'breathing' | 'shaping';
   text?: string;      // transcript / status (full level only)
   answer?: string;    // model answer (full level only)
 }

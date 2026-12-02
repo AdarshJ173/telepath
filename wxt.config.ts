@@ -25,8 +25,8 @@ export default defineConfig({
       'text-input': { suggested_key: { default: 'Alt+Shift+T' }, description: 'Type a one-shot command' },
     },
     web_accessible_resources: manifestVersion === 3
-      ? [{ resources: ['ring.html', 'chunks/*', 'assets/*'], matches: ['<all_urls>'] }]
-      : ['ring.html', 'chunks/*', 'assets/*'] as any,
+      ? [{ resources: ['icon/*'], matches: ['<all_urls>'] }]
+      : ['icon/*'] as any,
     ...(manifestVersion === 3
       ? { action: { default_icon: ICONS, default_title: 'Telepath' } }
       : { browser_action: { default_icon: ICONS, default_title: 'Telepath' } }),

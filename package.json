@@ -23,7 +23,7 @@
     "defuddle": "^0.19.13",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "voice-ring": "^0.2.0"
+    "thinking-orbs": "^0.3.2"
   },
   "description": "Your browser, at the speed of speech. Voice-first, parallel, millisecond browser control for Zen, Firefox and every Chromium browser.",
   "license": "MIT",
