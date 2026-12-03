@@ -31,7 +31,7 @@ export default defineConfig({
       ? { action: { default_icon: ICONS, default_title: 'Telepath' } }
       : { browser_action: { default_icon: ICONS, default_title: 'Telepath' } }),
     browser_specific_settings: browser === 'firefox'
-      ? { gecko: { id: 'telepath@local', strict_min_version: '128.0' } }
+      ? { gecko: { id: 'telepath@local', strict_min_version: '128.0', data_collection_permissions: { required: ['websiteContent', 'browsingActivity'] } } }
       : undefined,
   }),
   vite: () => ({
