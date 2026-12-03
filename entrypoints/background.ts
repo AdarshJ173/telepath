@@ -1,5 +1,6 @@
 import { route } from '../lib/router';
 import { planStep, transcribe, prewarm } from '../lib/llm';
+import { setCodeInPage } from '../lib/pageapi';
 import { runDag, DagRunner, ensureContent, toFrame, frameIds, waitLoad, FRAME_STRIDE, type NodeOut } from '../lib/executor';
 import { getSettings } from '../lib/settings';
 import type { Dag, UiState } from '../lib/types';
@@ -274,6 +275,14 @@ export default defineBackground({ persistent: true, main() {
       case 'dom-dirty':
         invalidate('dom');
         return;
+      case 'set-code': {
+        // Set a code editor's text through its own API in the page's world (no clipboard, no prompts, one undo step).
+        const tabId = sender.tab?.id;
+        if (tabId === undefined) return Promise.resolve({ ok: false });
+        return browser.scripting.executeScript({
+          target: { tabId, frameIds: [sender.frameId ?? 0] }, world: 'MAIN' as any, func: setCodeInPage, args: [msg.text],
+        }).then((r) => { const ok = !!r?.[0]?.result; log('type', ok ? 'code set via editor API' : 'no editor API found, falling back'); return { ok }; }, (e) => { log('type', 'set-code failed', (e as Error).message); return { ok: false }; });
+      }
       case 'page-hotkey':
         if (msg.kind === 'listen') onListenHotkey('page'); else onTextHotkey('page');
         return;

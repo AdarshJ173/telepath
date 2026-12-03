@@ -106,8 +106,16 @@ export function makeActions() {
       Object.defineProperties(selAll, { keyCode: { value: 65 }, which: { value: 65 } });
       input.dispatchEvent(selAll);
       try { if (input.isContentEditable) document.execCommand('selectAll'); } catch {}
-      // An editor that handles paste calls preventDefault and renders a tick later: that is success, never re-insert.
-      if (!pasteInto(input, text)) {
+      // 1) The editor's own API, run in the page (exact, every browser, no clipboard prompt).
+      code.setAttribute('data-telepath-code', '');
+      let viaApi = false;
+      try { viaApi = !!(await browser.runtime.sendMessage({ type: 'set-code', text }) as any)?.ok; } catch {}
+      code.removeAttribute('data-telepath-code');
+      if (viaApi) { /* done */ }
+      // 2) Firefox drops synthetic clipboard data and the editor would ask the real clipboard ("Paste" prompt): type the block.
+      else if (/Firefox/.test(navigator.userAgent)) { try { document.execCommand('insertText', false, text); } catch {} }
+      // 3) Chromium: a synthetic paste is inserted verbatim. Handled (preventDefault) = success, never re-insert.
+      else if (!pasteInto(input, text)) {
         await sleep(150);
         // Editor ignored the synthetic paste: insert as one block (one edit, far less auto-indent damage).
         if (!norm(code.textContent ?? '').includes(sample(text).slice(0, 12))) { try { document.execCommand('insertText', false, text); } catch {} }
