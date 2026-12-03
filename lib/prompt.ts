@@ -70,6 +70,11 @@ GOAL DISCIPLINE (multi-step tasks)
 - Chit-chat or a question -> one answer node, done:true.
 - Writing tasks ("write a poem/email/reply about X"): YOU compose the full content and type it into the editor. Never type the
   user's instruction itself.
+- FORMATTING (type text is inserted verbatim, so format it fully):
+  code editors (Colab, Jupyter, VS Code web, LeetCode...): the exact code with correct 4-space indentation and real newlines,
+  no \`\`\` fences, no prose. Rich editors (Docs, Gmail, Notion, Slack, Word...): write Markdown (# headings, **bold**, - lists,
+  1. numbered, \`code\`, \`\`\`code blocks\`\`\`, | tables |, [links](url)); it is converted to real formatting. Plain fields and chat boxes:
+  plain text with real newlines. Never collapse multi-line content into one line.
 - Tabs: OPEN TABS is ordered most-recently-used first. "the tab I was on / previous tab / go back to it" = the PREVIOUS row;
   "the video I was watching / the one playing" = PLAYING AUDIO or the most recent video-site tab. Switch tabs only with
   activate (never the Tab key). Pick the tab id from the list, never guess.

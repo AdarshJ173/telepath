@@ -1,3 +1,4 @@
+import { codeEditorOf, unfence, pasteInto, mdToHtml, mdToPlain } from './format';
 // In-page actuation: framework-safe clicks, typing, keys, verification. Shared by the content script and tests.
 import { elById } from './snapshot';
 
@@ -84,11 +85,51 @@ export function makeActions() {
       // Model picked a wrapper: use the editable inside it.
       const inner = el.querySelector<HTMLElement>('input:not([type=hidden]),textarea,[contenteditable=""],[contenteditable=true]');
       if (inner) el = inner;
+      else {
+        // Editors that type into a hidden frame (Google Docs, some WYSIWYGs): follow focus into same-origin iframes.
+        let a: Element | null = document.activeElement;
+        try { while (a instanceof HTMLIFrameElement && a.contentDocument) a = a.contentDocument.activeElement; } catch {}
+        if (a && a !== document.body && ((a as HTMLElement).isContentEditable || a instanceof HTMLTextAreaElement)) el = a as HTMLElement;
+      }
     }
-    el.focus();
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    const code = codeEditorOf(el);
+    const sample = (t: string) => (t.split('\n').find((l) => l.trim()) ?? '').trim().slice(0, 24);
+    const norm = (t: string) => t.replace(/\u00a0/g, ' ');
+    if (code) {
+      // Code editor: paste verbatim so auto-indent / auto-close can't mangle it. Replace existing content.
+      text = unfence(text);
+      const input = code.querySelector<HTMLElement>('textarea, .cm-content, [contenteditable="true"]') ?? el;
+      input.focus();
+      const mac = /Mac/.test(navigator.platform);
+      // Select all first so we replace, not append. Editors read the legacy keyCode, which synthetic events lack.
+      const selAll = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', ctrlKey: !mac, metaKey: mac, bubbles: true, cancelable: true, composed: true });
+      Object.defineProperties(selAll, { keyCode: { value: 65 }, which: { value: 65 } });
+      input.dispatchEvent(selAll);
+      try { if (input.isContentEditable) document.execCommand('selectAll'); } catch {}
+      // An editor that handles paste calls preventDefault and renders a tick later: that is success, never re-insert.
+      if (!pasteInto(input, text)) {
+        await sleep(150);
+        // Editor ignored the synthetic paste: insert as one block (one edit, far less auto-indent damage).
+        if (!norm(code.textContent ?? '').includes(sample(text).slice(0, 12))) { try { document.execCommand('insertText', false, text); } catch {} }
+      }
+    } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      // Plain fields keep the exact text (Markdown stays Markdown: GitHub, Reddit... render it themselves).
+      el.focus();
       setNativeValue(el, text);
+    } else if (/\n|\*\*|^#{1,6}\s|```|^\s*([-*+]|\d+[.)])\s|\|.*\|/m.test(text)) {
+      // Rich editor + structured text: paste as real formatting (headings, lists, bold, code, tables, links).
+      el.focus();
+      const sel = getSelection(); const range = document.createRange();
+      range.selectNodeContents(el); sel?.removeAllRanges(); sel?.addRange(range);
+      const plain = mdToPlain(text);
+      pasteInto(el, plain, mdToHtml(text));
+      await sleep(80);
+      if (!norm(el.innerText).includes(sample(plain))) {
+        try { document.execCommand('insertHTML', false, mdToHtml(text)); } catch {}
+        if (!norm(el.innerText).includes(sample(plain))) { try { document.execCommand('insertText', false, plain); } catch {} }
+      }
     } else {
+      el.focus();
       // contenteditable (WhatsApp/Lexical, Slack/Quill, Gmail, ProseMirror): selection + insertText runs their beforeinput path.
       const sel = getSelection(); const range = document.createRange();
       range.selectNodeContents(el); sel?.removeAllRanges(); sel?.addRange(range);
